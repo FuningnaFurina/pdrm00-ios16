@@ -1,4 +1,4 @@
-name: xnu
+﻿name: xnu
 
 on:
   workflow_dispatch:
@@ -34,9 +34,11 @@ env:
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    # macos-14 runner labels are cancelled for this account; macos-15 works and
+    # ships Xcode 15.4 alongside 16.x. The step below picks the lowest Xcode on
+    # the image (15.x): its iig matches the xnu-8796 IORPC ABI (Xcode 16's iig
+    # emits IORPC.kernelContent, which this xnu lacks).
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -122,3 +124,4 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+

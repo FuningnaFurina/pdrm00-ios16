@@ -1,0 +1,9 @@
+﻿name: xcode-probe
+on:
+  workflow_dispatch:
+jobs:
+  t:
+    runs-on: macos-15
+    steps:
+      - run: ls -d /Applications/Xcode*.app
+      - run: xcodebuild -version
