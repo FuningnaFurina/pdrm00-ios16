@@ -197,7 +197,7 @@ index 92f3e26..500052a 100644
      "     'IOClass'         = SweetPlatformExpert;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
 -    "     'IONameMatch'     = 'xiaomi,sweet';"
-+    "     'IONameMatch'     = ('xiaomi,sweet', 'sony,pdx203');"
++    "     'IONameMatch'     = ('xiaomi,sweet', 'sony,pdx203', 'oppo,pdrm00');"
      "     'IOProbeScore'    = 10000:32;"
      "   },"
      "   {"
