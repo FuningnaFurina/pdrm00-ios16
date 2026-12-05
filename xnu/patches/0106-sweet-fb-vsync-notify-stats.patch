@@ -1,0 +1,60 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -252,6 +252,10 @@
+ 	return true;
+ }
+ 
++static uint64_t sweet_fb_notify_dropped;
++static uint64_t sweet_fb_notify_sent;
++static uint64_t sweet_fb_vsync_logged;
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -264,6 +268,12 @@
+ 		0, 0,
+ 	};
+ 
++	if ((count % 600) == 0) {
++		sweet_fb_vsync_logged++;
++		IOLog("SWEET FB: %llu vsyncs, clients %u, dirty %d, paused %d, drops %llu sent %llu\n",
++		    count, fb->fClients->getCount(), fb->fDirty ? 1 : 0,
++		    fb->fConsolePaused ? 1 : 0, sweet_fb_notify_dropped, sweet_fb_notify_sent);
++	}
+ 	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+@@ -361,7 +371,7 @@
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+-	if ((++sweet_fb_swap_count % 120) == 0) {
++	if ((++sweet_fb_swap_count % 60) == 0) {
+ 		IOLog("SWEET FB: %llu swaps, mask 0x%x seq %u\n", sweet_fb_swap_count,
+ 		    get32(rec, 0x104), get32(rec, 0x50));
+ 	}
+@@ -376,7 +386,7 @@
+ 		sweet_fb_present_empty++;
+ 	}
+ 	sweet_fb_present_count++;
+-	if ((sweet_fb_present_count % 60) == 0) {
++	if ((sweet_fb_present_count % 30) == 0) {
+ 		IOLog("SWEET FB: %llu presents, %llu empty, mask 0x%x seq %u\n",
+ 		    sweet_fb_present_count, sweet_fb_present_empty, mask, get32(rec, 0x50));
+ 	}
+@@ -615,8 +625,15 @@
+ 	OSAsyncReference64 ref;
+ 
+ 	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
++		sweet_fb_notify_dropped++;
++		if ((sweet_fb_notify_dropped % 600) == 1) {
++			IOLog("SWEET FB: notify dropped type %u port 0x%x func 0x%llx dropped %llu sent %llu\n",
++			    type, fPort, (unsigned long long)fFunc[type],
++			    sweet_fb_notify_dropped, sweet_fb_notify_sent);
++		}
+ 		return;
+ 	}
++	sweet_fb_notify_sent++;
+ 	bzero(ref, sizeof(ref));
+ 	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+ 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
