@@ -1,5 +1,5 @@
---- a/xnu/bsd/kern/kern_exec.c
-+++ b/xnu/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
 @@ -4890,6 +4890,16 @@
  	muap.mac_p = USER_ADDR_NULL;
  	err = __mac_execve(p, &muap, retval);

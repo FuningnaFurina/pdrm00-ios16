@@ -1,5 +1,5 @@
---- a/xnu/bsd/dev/sweet_geni.c
-+++ b/xnu/bsd/dev/sweet_geni.c
+--- a/bsd/dev/sweet_geni.c
++++ b/bsd/dev/sweet_geni.c
 @@ -72,6 +72,11 @@
  	return false;
  }
@@ -31,8 +31,8 @@
  		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
  		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
  		sweet_mmio_wr(gcc, rcg + 4u, cfg);
---- a/xnu/bsd/dev/sweet_touch.c
-+++ b/xnu/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
 @@ -33,6 +33,7 @@
  extern kern_return_t thread_terminate(thread_t);
  extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
