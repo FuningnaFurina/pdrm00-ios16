@@ -1211,6 +1211,7 @@
 +}
 +
 +static uint32_t sweet_fb_swaps_logged;
++static uint32_t sweet_fb_swap_log_max = 16;
 +
 +/* Copy each enabled layer's surface into the panel memory (no scaling). */
 +void
@@ -1240,7 +1241,7 @@
 +			continue;
 +		}
 +		SweetSurface *s = sweet_surface_copy(id);
-+		if (sweet_fb_swaps_logged < 16) {
++		if (sweet_fb_swaps_logged < sweet_fb_swap_log_max) {
 +			sweet_fb_swaps_logged++;
 +			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
 +			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
@@ -1252,6 +1253,16 @@
 +			continue;
 +		}
 +		uintptr_t src = s->kernelAddress();
++		if (src != 0 && s->allocSize >= 4096) {
++			uint32_t seq = get32(rec, 0x50);
++			if (seq < 8 || (seq % 120) == 0) {
++				uint32_t sum = 0, stride = (uint32_t)(s->allocSize / 256);
++				for (uint32_t k = 0; k < 64; k++) {
++					sum += ((const uint32_t *)src)[k * stride];
++				}
++				IOLog("SWEET FB: swap %u sum 0x%x\n", seq, sum);
++			}
++		}
 +		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
 +		if (w <= 0 || h <= 0) {
 +			w = (int32_t)s->width;
