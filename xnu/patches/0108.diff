@@ -1,0 +1,19 @@
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -4890,6 +4890,16 @@
+ 	muap.mac_p = USER_ADDR_NULL;
+ 	err = __mac_execve(p, &muap, retval);
+ 
++	if (err != 0) {
++		char sweet_exec_path[96];
++		size_t sweet_exec_len = 0;
++
++		if (copyinstr(uap->fname, sweet_exec_path, sizeof(sweet_exec_path),
++		    &sweet_exec_len) == 0) {
++			printf("SWEET EXECFAIL: %s -> %d\n", sweet_exec_path, err);
++		}
++	}
++
+ 	return err;
+ }
+ 
