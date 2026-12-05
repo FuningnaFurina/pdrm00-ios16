@@ -1,0 +1,37 @@
+--- a/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -604,10 +604,12 @@
+ }
+ 
+ IOReturn
+-IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
+-    __unused io_user_reference_t refCon)
++IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++    io_user_reference_t refCon)
+ {
+ 	mach_port_t old;
++	IOLog("SWEET FB: registerNotificationPort type %u port 0x%x refcon 0x%llx\n",
++	    type, (unsigned)port, (unsigned long long)refCon);
+ 	IOLockLock(fFB->fLock);
+ 	old = fPort;
+ 	fPort = port;
+@@ -618,12 +620,19 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++static uint32_t sweet_fb_noport_logged;
+ /* Called with the framebuffer lock held. */
+ void
+ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uint32_t count)
+ {
+ 	OSAsyncReference64 ref;
+ 
++	if (type < SWEET_FB_NOTIFY_TYPES && fFunc[type] != 0 && fPort == MACH_PORT_NULL &&
++	    sweet_fb_noport_logged < 4) {
++		sweet_fb_noport_logged++;
++		IOLog("SWEET FB: notify type %u has func 0x%llx but NO PORT (client never registered one)\n",
++		    type, (unsigned long long)fFunc[type]);
++	}
+ 	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
+ 		sweet_fb_notify_dropped++;
+ 		if ((sweet_fb_notify_dropped % 600) == 1) {
