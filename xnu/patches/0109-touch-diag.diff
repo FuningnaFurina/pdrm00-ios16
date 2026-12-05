@@ -1,0 +1,112 @@
+--- a/xnu/bsd/dev/sweet_geni.c
++++ b/xnu/bsd/dev/sweet_geni.c
+@@ -72,6 +72,11 @@
+ 	return false;
+ }
+ 
++/* 0109: diagnostics.  When set, program the SE clock root even if the
++ * DFS status bit reads back set (ABL leaves the RCG unprogrammed on
++ * PDRM00, so the DFS fast path would skip the clock enable). */
++int sweet_geni_force_rcg = 0;
++
+ bool
+ sweet_geni_clocks(const char *tag, vm_offset_t gcc, uint32_t vote, uint32_t vote_mask,
+     uint32_t rcg, const uint32_t *halts, unsigned nhalts)
+@@ -82,7 +87,7 @@
+ 	uint32_t cfg = sweet_mmio_rd(gcc, rcg + 4u);
+ 	printf("%s: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n", tag,
+ 	    sweet_mmio_rd(gcc, vote), sweet_mmio_rd(gcc, rcg), cfg, dfs);
+-	if (dfs & 1u) {
++	if ((dfs & 1u) && !sweet_geni_force_rcg) {
+ 		/* SE CLK_SEL=0 selects DFS performance level 0. Do not alter tables. */
+ 		cfg = sweet_mmio_rd(gcc, rcg + 0x1cu);
+ 		if ((cfg & 0x371fu) != 1u) {
+@@ -90,6 +95,9 @@
+ 			return false;
+ 		}
+ 	} else {
++		if (sweet_geni_force_rcg && (dfs & 1u)) {
++			printf("%s: forcing RCG programming (dfs=%#x)\n", tag, dfs);
++		}
+ 		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
+ 		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
+ 		sweet_mmio_wr(gcc, rcg + 4u, cfg);
+--- a/xnu/bsd/dev/sweet_touch.c
++++ b/xnu/bsd/dev/sweet_touch.c
+@@ -33,6 +33,7 @@
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern int sweet_geni_force_rcg;
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_GCC_PA     0x00100000u
+@@ -480,6 +481,21 @@
+ }
+ 
+ static void
++touch_dump_gpio(const char *when)
++{
++	printf("SWEET TOUCH: gpio %s sda cfg=%#x io=%#x scl cfg=%#x io=%#x "
++	    "reset cfg=%#x io=%#x irq cfg=%#x io=%#x\n", when,
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.sda)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_IO(st.sda)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.scl)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_IO(st.scl)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.reset)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_IO(st.reset)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.irq)),
++	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_IO(st.irq)));
++}
++
++static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+ 	unsigned delay_s = 45;
+@@ -499,7 +515,8 @@
+ 			maxpin = pins[i];
+ 		}
+ 	}
+-	printf("SWEET TOUCH: mapping GCC/TLMM/SE %#llx\n", st.se_pa);
++	printf("SWEET TOUCH: mapping GCC/TLMM/SE %#llx, TLMM %#llx mux %u\n",
++	    st.se_pa, (unsigned long long)st.tlmm_pa, st.mux);
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
+ 	st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, (maxpin + 1u) * 0x1000u);
+ 	st.geni.se = ml_io_map((vm_offset_t)st.se_pa, 0x4000);
+@@ -508,6 +525,7 @@
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
+ 		goto out;
+ 	}
++	touch_dump_gpio("after map");
+ 	if (!sweet_geni_clocks("SWEET TOUCH", st.gcc, st.gcc_vote, st.gcc_vote_mask, st.gcc_rcg,
+ 	    st.gcc_halt, st.nhalts) || !sweet_geni_setup(&st.geni)) {
+ 		goto out;
+@@ -529,6 +547,7 @@
+ 		}
+ 		st.kind = TOUCH_SECTS;
+ 		ok = sects_start();
++		touch_dump_gpio("after start");
+ 	} else {
+ 		ok = goodix_start();
+ 	}
+@@ -664,6 +683,20 @@
+ 		printf("SWEET TOUCH: disabled (sweettouch=0)\n");
+ 		return;
+ 	}
++	uint64_t tlmm_arg = 0;
++	uint32_t mux_arg = 0, force_arg = 0;
++	if (PE_parse_boot_argn("sweetgenitlmm", &tlmm_arg, sizeof(tlmm_arg))) {
++		st.tlmm_pa = tlmm_arg;
++		printf("SWEET TOUCH: TLMM base overridden to %#llx\n",
++		    (unsigned long long)st.tlmm_pa);
++	}
++	if (PE_parse_boot_argn("sweetgenimux", &mux_arg, sizeof(mux_arg))) {
++		st.mux = mux_arg;
++		printf("SWEET TOUCH: mux overridden to %u\n", st.mux);
++	}
++	if (PE_parse_boot_argn("sweetgeniforce", &force_arg, sizeof(force_arg))) {
++		sweet_geni_force_rcg = (int)force_arg;
++	}
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
