@@ -10,8 +10,8 @@
 +    io_user_reference_t refCon)
  {
  	mach_port_t old;
-+	IOLog("SWEET FB: registerNotificationPort type %u port 0x%x refcon 0x%llx\n",
-+	    type, (unsigned)port, (unsigned long long)refCon);
++	IOLog("SWEET FB: registerNotificationPort type %u port 0x%llx refcon 0x%llx\n",
++	    type, (unsigned long long)(uintptr_t)port, (unsigned long long)refCon);
  	IOLockLock(fFB->fLock);
  	old = fPort;
  	fPort = port;
