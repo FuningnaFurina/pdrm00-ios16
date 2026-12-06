@@ -1,0 +1,38 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -95,6 +95,7 @@
+ } st;
+ static int touch_sleep_chan;
+ static int sweet_touch_scan;
++static int sweet_touch_dump;
+ 
+ static void
+ touch_wait(unsigned ms)
+@@ -547,6 +548,17 @@
+ 				goto out;
+ 			}
+ 		}
++		if (sweet_touch_dump) {
++			unsigned shown = 0;
++			for (uint64_t a = 0xf000000ull; a < 0xf500000ull && shown < 400; a += 0x1000ull) {
++				uint32_t v = sweet_mmio_rd((vm_offset_t)a, 0);
++				if (v) {
++					printf("SWEET TOUCH: dump %#llx = %#x\n", (unsigned long long)a, v);
++					shown++;
++				}
++			}
++			printf("SWEET TOUCH: dump done, %u nonzero pages\n", shown);
++		}
+ 		if (sweet_touch_scan) {
+ 			for (unsigned round = 0; round < 60; ++round) {
+ 				for (uint32_t m = 1; m <= 5; ++m) {
+@@ -720,6 +732,9 @@
+ 	if (PE_parse_boot_argn("sweetgeniscan", &sweet_touch_scan, sizeof(sweet_touch_scan))) {
+ 		printf("SWEET TOUCH: scan mode %d\n", sweet_touch_scan);
+ 	}
++	if (PE_parse_boot_argn("sweetgenidump", &sweet_touch_dump, sizeof(sweet_touch_dump))) {
++		printf("SWEET TOUCH: dump mode %d\n", sweet_touch_dump);
++	}
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
