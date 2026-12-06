@@ -1,0 +1,69 @@
+--- a/bsd/dev/sweet_geni.c
++++ b/bsd/dev/sweet_geni.c
+@@ -76,11 +76,16 @@
+  * DFS status bit reads back set (ABL leaves the RCG unprogrammed on
+  * PDRM00, so the DFS fast path would skip the clock enable). */
+ int sweet_geni_force_rcg = 0;
++int sweet_geni_skip_clocks = 0;
+ 
+ bool
+ sweet_geni_clocks(const char *tag, vm_offset_t gcc, uint32_t vote, uint32_t vote_mask,
+     uint32_t rcg, const uint32_t *halts, unsigned nhalts)
+ {
++	if (sweet_geni_skip_clocks) {
++		printf("%s: clock init skipped by boot arg\n", tag);
++		return true;
++	}
+ 	/* Vote on only the wrapper and this SE, preserving other clock users. */
+ 	sweet_mmio_wr(gcc, vote, sweet_mmio_rd(gcc, vote) | vote_mask);
+ 	uint32_t dfs = sweet_mmio_rd(gcc, rcg + 0x14u);
+@@ -119,6 +124,16 @@
+ 		}
+ 	}
+ 	printf("%s: GCC branches %s\n", tag, all ? "running" : "not all running, probing anyway");
++	if (!all) {
++		for (unsigned i = 0; i < nhalts; ++i) {
++			sweet_mmio_wr(gcc, halts[i], sweet_mmio_rd(gcc, halts[i]) | 1u);
++		}
++		/* give the fabric a moment, then report what the enables read back */
++		for (unsigned i = 0; i < nhalts; ++i) {
++			printf("%s: branch %#x now %#x\n", tag, halts[i],
++			    sweet_mmio_rd(gcc, halts[i]));
++		}
++	}
+ 	return true;
+ }
+ 
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -529,16 +529,16 @@
+ 	}
+ 	touch_dump_gpio("after map");
+ 		if (sweet_touch_dump) {
+-			vm_offset_t w = ml_io_map(0xf100000u, 0x400000u);
++			vm_offset_t w = ml_io_map(0xf000000u, 0x40000u);
+ 			if (!w) {
+ 				printf("SWEET TOUCH: dump window map failed\n");
+ 			} else {
+ 				unsigned shown = 0;
+-				for (uint64_t off = 0; off < 0x400000ull && shown < 512; off += 0x1000ull) {
++				for (uint64_t off = 0; off < 0x40000ull && shown < 64; off += 0x1000ull) {
+ 					uint32_t v = sweet_mmio_rd(w, off);
+-					if (v || off < 0x4000ull) {
++					if (1) {
+ 						printf("SWEET TOUCH: dump %#llx = %#x\n",
+-						    (unsigned long long)(0xf100000ull + off), v);
++						    (unsigned long long)(0xf000000ull + off), v);
+ 						shown++;
+ 					}
+ 				}
+@@ -735,6 +735,9 @@
+ 	if (PE_parse_boot_argn("sweetgeniforce", &force_arg, sizeof(force_arg))) {
+ 		sweet_geni_force_rcg = (int)force_arg;
+ 	}
++	if (PE_parse_boot_argn("sweetgeninoclock", &force_arg, sizeof(force_arg))) {
++		sweet_geni_skip_clocks = (int)force_arg;
++	}
+ 	if (PE_parse_boot_argn("sweetgeniscan", &sweet_touch_scan, sizeof(sweet_touch_scan))) {
+ 		printf("SWEET TOUCH: scan mode %d\n", sweet_touch_scan);
+ 	}
