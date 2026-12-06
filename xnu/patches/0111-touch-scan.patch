@@ -1,0 +1,52 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -540,11 +540,30 @@
+ 		touch_gpio(st.scl, st.mux, 0, 0, false, false);
+ 		for (unsigned i = 0; i < st.nrails; ++i) {
+ 			int power_error = sweet_rpmh_vreg_enable(st.rail[i], st.rail_mv[i]);
++			printf("SWEET TOUCH: rail %s %umV vote -> %d\n", st.rail[i], st.rail_mv[i], power_error);
+ 			if (power_error && !st.rails_optional) {
+ 				printf("SWEET TOUCH: %s RPMh enable failed %d; probes skipped\n", st.rail[i], power_error);
+ 				goto out;
+ 			}
+ 		}
++		if (sweet_touch_scan) {
++			for (unsigned round = 0; round < 60; ++round) {
++				for (uint32_t m = 1; m <= 5; ++m) {
++					touch_gpio(st.sda, m, 0, 0, false, false);
++					touch_gpio(st.scl, m, 0, 0, false, false);
++					touch_wait(5);
++					uint8_t bscan = 0;
++					int escan = sects_read(SECTS_READ_BOOT_STATUS, &bscan, 1);
++					printf("SWEET TOUCH: scan mux=%u cfg36=%#x cfg37=%#x err=%d boot=%#x\n", m,
++					    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.sda)),
++					    sweet_mmio_rd(st.gpio, TOUCH_GPIO_CFG(st.scl)), escan, bscan);
++				}
++				touch_gpio(st.sda, st.mux, 0, 0, false, false);
++				touch_gpio(st.scl, st.mux, 0, 0, false, false);
++				touch_wait(5000);
++			}
++			goto out;
++		}
+ 		st.kind = TOUCH_SECTS;
+ 		ok = sects_start();
+ 		touch_dump_gpio("after start");
+@@ -599,6 +618,8 @@
+ 	return fallback;
+ }
+ 
++static int sweet_touch_scan;
++
+ static bool
+ touch_config(DTEntry node)
+ {
+@@ -697,6 +718,9 @@
+ 	if (PE_parse_boot_argn("sweetgeniforce", &force_arg, sizeof(force_arg))) {
+ 		sweet_geni_force_rcg = (int)force_arg;
+ 	}
++	if (PE_parse_boot_argn("sweetgeniscan", &sweet_touch_scan, sizeof(sweet_touch_scan))) {
++		printf("SWEET TOUCH: scan mode %d\n", sweet_touch_scan);
++	}
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
