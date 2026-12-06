@@ -1,6 +1,14 @@
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -540,11 +540,30 @@
+@@ -94,6 +94,7 @@
+ 	unsigned panel_w, panel_h;
+ } st;
+ static int touch_sleep_chan;
++static int sweet_touch_scan;
+ 
+ static void
+ touch_wait(unsigned ms)
+@@ -540,11 +541,30 @@
  		touch_gpio(st.scl, st.mux, 0, 0, false, false);
  		for (unsigned i = 0; i < st.nrails; ++i) {
  			int power_error = sweet_rpmh_vreg_enable(st.rail[i], st.rail_mv[i]);
@@ -31,16 +39,7 @@
  		st.kind = TOUCH_SECTS;
  		ok = sects_start();
  		touch_dump_gpio("after start");
-@@ -599,6 +618,8 @@
- 	return fallback;
- }
- 
-+static int sweet_touch_scan;
-+
- static bool
- touch_config(DTEntry node)
- {
-@@ -697,6 +718,9 @@
+@@ -697,6 +717,9 @@
  	if (PE_parse_boot_argn("sweetgeniforce", &force_arg, sizeof(force_arg))) {
  		sweet_geni_force_rcg = (int)force_arg;
  	}
