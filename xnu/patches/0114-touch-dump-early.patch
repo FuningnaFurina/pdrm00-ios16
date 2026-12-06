@@ -1,0 +1,38 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -528,6 +528,17 @@
+ 		goto out;
+ 	}
+ 	touch_dump_gpio("after map");
++		if (sweet_touch_dump) {
++			unsigned shown = 0;
++			for (uint64_t a = 0xf100000ull; a < 0xf500000ull && shown < 512; a += 0x1000ull) {
++				uint32_t v = sweet_mmio_rd((vm_offset_t)a, 0);
++				if (v || (a < 0xf104000ull)) {
++					printf("SWEET TOUCH: dump %#llx = %#x\n", (unsigned long long)a, v);
++					shown++;
++				}
++			}
++			printf("SWEET TOUCH: dump done, %u pages shown\n", shown);
++		}
+ 	if (!sweet_geni_clocks("SWEET TOUCH", st.gcc, st.gcc_vote, st.gcc_vote_mask, st.gcc_rcg,
+ 	    st.gcc_halt, st.nhalts) || !sweet_geni_setup(&st.geni)) {
+ 		goto out;
+@@ -548,17 +559,6 @@
+ 				goto out;
+ 			}
+ 		}
+-		if (sweet_touch_dump) {
+-			unsigned shown = 0;
+-			for (uint64_t a = 0xf100000ull; a < 0xf500000ull && shown < 512; a += 0x1000ull) {
+-				uint32_t v = sweet_mmio_rd((vm_offset_t)a, 0);
+-				if (v || (a < 0xf104000ull)) {
+-					printf("SWEET TOUCH: dump %#llx = %#x\n", (unsigned long long)a, v);
+-					shown++;
+-				}
+-			}
+-			printf("SWEET TOUCH: dump done, %u pages shown\n", shown);
+-		}
+ 		if (sweet_touch_scan) {
+ 			for (unsigned round = 0; round < 60; ++round) {
+ 				for (uint32_t m = 1; m <= 5; ++m) {
