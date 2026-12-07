@@ -1,0 +1,63 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -636,10 +636,40 @@
+ 	return true;
+ }
+ 
++
++/*
++ * Synthetic touch, for boards whose IC is not driven yet: play a swipe-up
++ * so the lock screen can be dismissed and the rest of the UI exercised.
++ * Gated by the sweetfaketouch boot argument.
++ */
++static void
++fake_touch_thread(void *param, wait_result_t wr)
++{
++	const struct timespec start_wait = { .tv_sec = 45 };
++	const struct timespec tick = { .tv_sec = 0, .tv_nsec = 60 * 1000 * 1000 };
++	const struct timespec gap = { .tv_sec = 3 };
++	int round, step;
++	(void)param;
++	(void)wr;
++	msleep(NULL, NULL, PZERO, "ftw", &start_wait);
++	for (round = 0; round < 3; round++) {
++		sweet_hid_touch(0, 1, 540, 2200);
++		for (step = 1; step <= 12; step++) {
++			msleep(NULL, NULL, PZERO, "fts", &tick);
++			sweet_hid_touch(0, 1, 540, 2200 - step * 120);
++		}
++		sweet_hid_touch(0, 0, 540, 760);
++		msleep(NULL, NULL, PZERO, "ftg", &gap);
++	}
++	printf("SWEET TOUCH: fake swipe sequence done\n");
++	thread_terminate(current_thread());
++}
++
+ void
+ sweet_touch_init(void)
+ {
+ 	int enabled = 1;
++	int fake = 0;
+ 	thread_t thread;
+ 	if (st.started) {
+ 		return;
+@@ -660,10 +690,19 @@
+ 	st.panel_h = (unsigned)video.v_height;
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
++	(void)PE_parse_boot_argn("sweetfaketouch", &fake, sizeof(fake));
+ 	if (!enabled) {
+ 		printf("SWEET TOUCH: disabled (sweettouch=0)\n");
+ 		return;
+ 	}
++	if (fake) {
++		kern_return_t fkr = kernel_thread_start(fake_touch_thread, NULL, &thread);
++		if (fkr == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			printf("SWEET TOUCH: fake thread start failed %d\n", fkr);
++		}
++	}
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
