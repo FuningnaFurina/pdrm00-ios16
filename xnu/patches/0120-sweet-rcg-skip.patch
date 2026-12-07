@@ -1,0 +1,30 @@
+--- a/bsd/dev/sweet_geni.c
++++ b/bsd/dev/sweet_geni.c
+@@ -73,6 +73,7 @@
+ }
+ 
+ int sweet_geni_force_rcg = 0;
++int sweet_geni_skip_rcg = 1;
+ int sweet_geni_skip_clocks = 0;
+ 
+ bool
+@@ -96,11 +97,17 @@
+ 			printf("%s: DFS level0=%#x is not XO/1; need clock integration\n", tag, cfg);
+ 			return false;
+ 		}
++	} else if (sweet_geni_skip_rcg) {
++		printf("%s: RCG programming skipped (cfg=%#x dfs=%#x)\n", tag, cfg, dfs);
+ 	} else {
+ 		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
+-		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
+-		sweet_mmio_wr(gcc, rcg + 4u, cfg);
++		uint32_t want = (cfg & ~(0x371fu | (1u << 20))) | 0x100u;
++		printf("%s: rcg write cfg %#x -> %#x\n", tag, cfg, want);
++		sweet_mmio_wr(gcc, rcg + 4u, want);
++		printf("%s: rcg cfg now %#x, cmd %#x\n", tag,
++		    sweet_mmio_rd(gcc, rcg + 4u), sweet_mmio_rd(gcc, rcg));
+ 		sweet_mmio_wr(gcc, rcg, sweet_mmio_rd(gcc, rcg) | 1u);
++		printf("%s: rcg cmd after update %#x\n", tag, sweet_mmio_rd(gcc, rcg));
+ 		if (!sweet_mmio_wait_clear(gcc, rcg, 1u)) {
+ 			printf("%s: RCG update timeout\n", tag);
+ 			return false;
