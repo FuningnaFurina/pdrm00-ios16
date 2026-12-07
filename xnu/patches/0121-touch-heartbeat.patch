@@ -1,0 +1,15 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -510,7 +510,11 @@
+ 	 */
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: %s starting in %u s\n", st.protocol, delay_s);
+-	touch_wait(delay_s * 1000u);
++	for (unsigned left = delay_s; left > 0; left = (left > 5u) ? left - 5u : 0u) {
++		printf("SWEET TOUCH: thread alive, %u s left\n", left);
++		touch_wait(5000);
++	}
++	printf("SWEET TOUCH: delay done, mapping next\n");
+ 	unsigned maxpin = st.sda;
+ 	const uint32_t pins[] = {st.scl, st.reset, st.irq, st.has_power_gpio ? st.power_gpio : 0};
+ 	for (unsigned i = 0; i < 4; ++i) {
