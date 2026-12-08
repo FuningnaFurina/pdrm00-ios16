@@ -1,0 +1,39 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -510,9 +510,23 @@
+ 	 */
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: %s starting in %u s\n", st.protocol, delay_s);
+-	for (unsigned left = delay_s; left > 0; left = (left > 5u) ? left - 5u : 0u) {
+-		printf("SWEET TOUCH: thread alive, %u s left\n", left);
+-		touch_wait(5000);
++	int probe = 0;
++	(void)PE_parse_boot_argn("sweetprobe", &probe, sizeof(probe));
++	if (probe > 0) {
++		printf("SWEET TOUCH: probe 1 thread start\n");
++		touch_wait(2000);
++		printf("SWEET TOUCH: probe 2 after 2 s\n");
++		touch_wait(2000);
++		printf("SWEET TOUCH: probe 3 after 4 s\n");
++		if (probe < 2) {
++			printf("SWEET TOUCH: probe end, thread exits\n");
++			thread_terminate(current_thread());
++		}
++	} else {
++		for (unsigned left = delay_s; left > 0; left = (left > 5u) ? left - 5u : 0u) {
++			printf("SWEET TOUCH: thread alive, %u s left\n", left);
++			touch_wait(5000);
++		}
+ 	}
+ 	printf("SWEET TOUCH: delay done, mapping next\n");
+ 	unsigned maxpin = st.sda;
+@@ -533,6 +547,9 @@
+ 		goto out;
+ 	}
+ 	touch_dump_gpio("after map");
++	if (probe) {
++		printf("SWEET TOUCH: probe 4 mapped, clocks next\n");
++	}
+ 		if (sweet_touch_dump) {
+ 			vm_offset_t w = ml_io_map(0xf000000u, 0x40000u);
+ 			if (!w) {
