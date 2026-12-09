@@ -1,24 +1,25 @@
---- a/bsd/dev/sweet_touch.c
-+++ b/bsd/dev/sweet_touch.c
-@@ -498,6 +498,60 @@
+--- a/bsd/dev/sweet_touch.c	2026-12-09 00:41:12.682774597 +0800
++++ b/bsd/dev/sweet_touch.c	2026-12-09 20:04:43.439371712 +0800
+@@ -498,6 +498,69 @@
  	    sweet_mmio_rd(st.gpio, TOUCH_GPIO_IO(st.irq)));
  }
  
-+
-+/* 0124: register probe for the touch bring-up (TLMM/GCC/SE13 + one write test). */
++/* 0124: register probe for the touch bring-up (TLMM/GCC/SE13 + offset tests). */
 +static void
 +touch_regs_probe(void)
 +{
-+	const uint64_t pas[] = {0xf000000ull, 0xf001000ull, 0xf025000ull, 0xf100000ull, 0xf125000ull};
++	const uint64_t pas[] = {0xf000000ull, 0xf001000ull, 0xf024000ull, 0xf025000ull};
 +
 +	for (unsigned i = 0; i < sizeof(pas) / sizeof(pas[0]); ++i) {
 +		vm_offset_t w = ml_io_map((vm_offset_t)(pas[i] & ~0xfffull), 0x1000);
 +
 +		if (!w) {
-+			printf("SWEET TOUCH: probe map failed %#llx\n", (unsigned long long)pas[i]);
++			printf("SWEET TOUCH: probe map failed %#llx
++", (unsigned long long)pas[i]);
 +			continue;
 +		}
-+		printf("SWEET TOUCH: probe reg %#llx = %#x\n", (unsigned long long)pas[i],
++		printf("SWEET TOUCH: probe reg %#llx = %#x
++", (unsigned long long)pas[i],
 +		    sweet_mmio_rd(w, (uint32_t)(pas[i] & 0xfffull)));
 +	}
 +	vm_offset_t g = ml_io_map(TOUCH_GCC_PA, 0x60000);
@@ -28,31 +29,39 @@
 +		    0x18004u, 0x18008u, 0x185fcu, 0x18600u, 0x18604u};
 +
 +		for (unsigned i = 0; i < sizeof(goff) / sizeof(goff[0]); ++i) {
-+			printf("SWEET TOUCH: probe gcc %#x = %#x\n", goff[i], sweet_mmio_rd(g, goff[i]));
++			printf("SWEET TOUCH: probe gcc %#x = %#x
++", goff[i], sweet_mmio_rd(g, goff[i]));
 +		}
 +		uint32_t vote = sweet_mmio_rd(g, 0x52008u);
 +
 +		sweet_mmio_wr(g, 0x52008u, vote | (1u << 27));
-+		printf("SWEET TOUCH: probe gcc vote %#x -> %#x\n", vote, sweet_mmio_rd(g, 0x52008u));
++		printf("SWEET TOUCH: probe gcc vote %#x -> %#x
++", vote, sweet_mmio_rd(g, 0x52008u));
 +	}
 +	vm_offset_t t = ml_io_map(0xf000000u, 0x40000u);
 +
 +	if (t) {
-+		uint32_t off = 0x1000u * (33u + 1u);
-+		uint32_t before = sweet_mmio_rd(t, off);
-+		uint32_t after;
++		uint32_t offs[] = {0x1000u * (33u + 1u), 0x1000u * 33u};
 +
-+		sweet_mmio_wr(t, off, 0xdead0000u | (before & 0xffffu));
-+		after = sweet_mmio_rd(t, off);
-+		sweet_mmio_wr(t, off, before);
-+		printf("SWEET TOUCH: probe tlmm wr %#x: %#x -> %#x restored %#x\n", off, before, after,
-+		    sweet_mmio_rd(t, off));
++		for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) {
++			uint32_t off = offs[i];
++			uint32_t before = sweet_mmio_rd(t, off);
++			uint32_t after;
++
++			sweet_mmio_wr(t, off, 0xdead0000u | (before & 0xffffu));
++			after = sweet_mmio_rd(t, off);
++			sweet_mmio_wr(t, off, before);
++			printf("SWEET TOUCH: probe tlmm wr %#x: %#x -> %#x restored %#x
++", off, before,
++			    after, sweet_mmio_rd(t, off));
++		}
 +	}
 +	if (st.geni.se) {
 +		static const uint32_t soff[] = {0x100u, 0x110u, 0x120u, 0x130u};
 +
 +		for (unsigned i = 0; i < sizeof(soff) / sizeof(soff[0]); ++i) {
-+			printf("SWEET TOUCH: probe se %#x = %#x\n", soff[i],
++			printf("SWEET TOUCH: probe se %#x = %#x
++", soff[i],
 +			    sweet_mmio_rd(st.geni.se, soff[i]));
 +		}
 +	}
@@ -61,7 +70,7 @@
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -547,6 +601,7 @@
+@@ -547,6 +610,7 @@
  		goto out;
  	}
  	touch_dump_gpio("after map");
