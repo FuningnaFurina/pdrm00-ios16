@@ -1,0 +1,25 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -529,6 +529,22 @@
+ 			touch_wait(5000);
+ 		}
+ 	}
++	if (probe >= 3) {
++		printf("SWEET TOUCH: probe 3 fast, mapping TLMM only\n");
++		st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, 0x28000u);
++		printf("SWEET TOUCH: probe 3 gpio=%#llx\n", (unsigned long long)st.gpio);
++		touch_wait(1200);
++		if (st.gpio) {
++			printf("SWEET TOUCH: probe 3 cfg36=%#x\n", sweet_mmio_rd(st.gpio, 0x24000u));
++			touch_wait(1200);
++			printf("SWEET TOUCH: probe 3 io36=%#x io37=%#x\n",
++			    sweet_mmio_rd(st.gpio, 0x24004u), sweet_mmio_rd(st.gpio, 0x25004u));
++			touch_wait(1200);
++			printf("SWEET TOUCH: probe 3 cfg37=%#x\n", sweet_mmio_rd(st.gpio, 0x25000u));
++		}
++		printf("SWEET TOUCH: probe 3 end\n");
++		thread_terminate(current_thread());
++	}
+ 	printf("SWEET TOUCH: delay done, mapping next\n");
+ 	unsigned maxpin = st.sda;
+ 	const uint32_t pins[] = {st.scl, st.reset, st.irq, st.has_power_gpio ? st.power_gpio : 0};
