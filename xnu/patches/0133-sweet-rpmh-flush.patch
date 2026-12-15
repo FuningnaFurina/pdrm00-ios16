@@ -1,0 +1,176 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -11,6 +11,14 @@
+ #include <machine/machine_routines.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++extern void sweet_log_flush_now(void);
++static void
++rh_flush(void)
++{
++	sweet_log_flush_now();
++	delay(20);
++}
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+@@ -80,6 +88,7 @@
+ 	}
+ 	printf("SWEET RPMH: readback timeout off=%#x want=%#x got=%#x\n",
+ 	    off, value, rh_read(rh_tcs, off));
++	rh_flush();
+ 	return false;
+ }
+ 
+@@ -111,6 +120,7 @@
+ 	}
+ 	if (!rh_rsc || !rh_tcs || !rh_dict) {
+ 		printf("SWEET RPMH: RSC/locator mapping failed\n");
++	rh_flush();
+ 		return ENOMEM;
+ 	}
+ 	uint32_t id = rh_read(rh_rsc, 0);
+@@ -121,22 +131,26 @@
+ 	rh_ncpt = (config >> 27) & 0x1fu;
+ 	printf("SWEET RPMH: rsc=%#x tcs=%#x DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
+ 	    RH_RSC_PA, RH_TCS_PA, RH_DRV, id, solver, config, count, rh_ncpt);
++	rh_flush();
+ 	/* This client implements the pre-v3 layout only; do not guess v3 offsets. */
+ 	if ((major != 1 && major != 2) || config == 0xffffffffu ||
+ 	    solver == 0xffffffffu || count < RH_NORMAL_N ||
+ 	    count > RH_TCS_SIZE / RH_TCS_STRIDE || rh_ncpt < 3 || rh_ncpt > 16) {
+ 		printf("SWEET RPMH: unsupported RSC geometry/revision\n");
++	rh_flush();
+ 		return ENODEV;
+ 	}
+ 	if (!rh_db) {
+ 		uint32_t pa = rh_read(rh_dict, 0);
+ 		uint32_t size = rh_read(rh_dict, 4);
+ 		printf("SWEET RPMH: cmd-db locator=%#x pa=%#x size=%#x\n", RH_DICT_PA, pa, size);
++	rh_flush();
+ 		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
+ 		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
+ 		    size < RH_DB_HEADER || size > RH_DB_MAX ||
+ 		    (uint64_t)pa + size > 0x100000000ULL) {
+ 			printf("SWEET RPMH: invalid cmd-db locator\n");
++	rh_flush();
+ 			return EINVAL;
+ 		}
+ 		rh_db = ml_io_map(pa, size);
+@@ -150,9 +164,11 @@
+ 	uint32_t flags = rh_read(rh_db, 140);
+ 	printf("SWEET RPMH: cmd-db version=%#x magic=%#x checksum=%#x flags=%#x\n",
+ 	    db_version, magic, rh_read(rh_db, 136), flags);
++	rh_flush();
+ 	/* Linux only checks magic; version 1 is an intentionally stricter policy. */
+ 	if (magic != RH_DB_MAGIC || db_version != 1 || (flags & 1u)) {
+ 		printf("SWEET RPMH: unsupported/standalone cmd-db\n");
++	rh_flush();
+ 		return EINVAL;
+ 	}
+ 	return 0;
+@@ -178,6 +194,7 @@
+ 		if (slave < 3 || slave > 5 || (entries & 3u) ||
+ 		    !rh_range(entries, count * RH_DB_ENTRY) || !rh_range(aux, 0)) {
+ 			printf("SWEET RPMH: malformed cmd-db slave header %u\n", i);
++	rh_flush();
+ 			return EINVAL;
+ 		}
+ 		for (unsigned j = 0; j < count; ++j) {
+@@ -189,6 +206,7 @@
+ 			if (slave != RH_VRM || (addr >> 16) != RH_VRM || (addr & 15u) ||
+ 			    !rh_range(aux + rh_db16(e + 22), rh_db16(e + 20))) {
+ 				printf("SWEET RPMH: invalid VRM entry for %s\n", res);
++	rh_flush();
+ 				return EINVAL;
+ 			}
+ 			*address = addr;
+@@ -196,10 +214,12 @@
+ 			printf("SWEET RPMH: %s addr=%#x slave=%u aux-version=%#x priority=%#x:%#x\n",
+ 			    res, addr, slave, rh_db16(h + 8),
+ 			    rh_read(rh_db, e + 8), rh_read(rh_db, e + 12));
++	rh_flush();
+ 		}
+ 	}
+ 	if (matches != 1) {
+ 		printf("SWEET RPMH: %s lookup matches=%u; refusing\n", res, matches);
++	rh_flush();
+ 		return ENODEV;
+ 	}
+ 	return 0;
+@@ -228,6 +248,7 @@
+ 		printf("SWEET RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
+ 		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
+ 		    enabled, rh_read(rh_tcs, b + RH_WAIT));
++	rh_flush();
+ 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
+ 			return EIO;
+ 		}
+@@ -235,6 +256,7 @@
+ 			if ((enabled & (1u << c)) &&
+ 			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
+ 				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
++	rh_flush();
+ 				return EBUSY;
+ 			}
+ 		}
+@@ -244,6 +266,7 @@
+ 	}
+ 	if (chosen < 0) {
+ 		printf("SWEET RPMH: no empty idle ACTIVE TCS; leaving inherited state intact\n");
++	rh_flush();
+ 		return EBUSY;
+ 	}
+ 	unsigned t = (unsigned)chosen;
+@@ -270,6 +293,7 @@
+ 	const uint32_t offsets[3] = {0, 8, 4};
+ 	const uint32_t values[3] = {mv, 7, 1};
+ 	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
++	rh_flush();
+ 	for (unsigned c = 0; c < 3; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+@@ -305,8 +329,10 @@
+ 	}
+ 	printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+ 	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
++	rh_flush();
+ 	if (!done) {
+ 		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
++	rh_flush();
+ 		return ETIMEDOUT;
+ 	}
+ 	/* Proven completion: clear trigger before mode, then free only our commands. */
+@@ -321,6 +347,7 @@
+ 	}
+ 	rh_poisoned = false;
+ 	printf("SWEET RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
++	rh_flush();
+ 	return 0;
+ }
+ 
+@@ -330,6 +357,7 @@
+ 	/* Only PMIC5 LDOs, at the voltage the board's ADT (tools/boards) carries for them. */
+ 	if (!res || strncmp(res, "ldo", 3) || mv < 500 || mv > 3400) {
+ 		printf("SWEET RPMH: expected an ldo resource and 500..3400 mV\n");
++	rh_flush();
+ 		return EINVAL;
+ 	}
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+@@ -339,6 +367,7 @@
+ 	uint32_t address = 0;
+ 	if (rh_poisoned) {
+ 		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++	rh_flush();
+ 		goto out;
+ 	}
+ 	error = rh_map();
+@@ -351,6 +380,7 @@
+ out:
+ 	if (error) {
+ 		printf("SWEET RPMH: enable failed errno=%d\n", error);
++	rh_flush();
+ 	}
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
