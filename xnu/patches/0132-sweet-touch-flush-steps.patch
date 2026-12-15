@@ -1,0 +1,83 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -689,6 +689,12 @@
+ void sweet_log_append(const char *c, int size);
+ 
+ void
++sweet_log_flush_now(void)
++{
++	wakeup(&sweet_log_chan);
++}
++
++void
+ sweet_log_append(const char *c, int size)
+ {
+ 	if (size <= 0) {
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -121,6 +121,7 @@
+ 
+ static vm_offset_t bb_gpio;
+ static bool bb_enabled;
++extern void sweet_log_flush_now(void);
+ static int touch_sects(void);
+ 
+ static uint32_t
+@@ -326,6 +327,13 @@
+ }
+ 
+ static void
++bb_flush(void)
++{
++	sweet_log_flush_now();
++	touch_wait(30);
++}
++
++static void
+ touch_bb_run(void)
+ {
+ 	printf("SWEET TOUCH: bit-bang I2C, SOUTH tile %#llx\n", (unsigned long long)BB_TILE_PA);
+@@ -341,24 +349,35 @@
+ 	    bb_rd(bb_cfg_off(st.reset)), bb_rd(bb_cfg_off(st.irq)));
+ 	bb_input(st.irq, 0);
+ 	printf("SWEET TOUCH: bb step irq input ok\n");
++	bb_flush();
+ 	bb_output(st.reset, false, 8);
+ 	printf("SWEET TOUCH: bb step reset output ok\n");
++	bb_flush();
+ 	bb_recover();
+ 	printf("SWEET TOUCH: bb step recover ok\n");
++	bb_flush();
+ 	for (unsigned i = 0; i < st.nrails; ++i) {
+ 		printf("SWEET TOUCH: rail %s %umV voting\n", st.rail[i], st.rail_mv[i]);
++		bb_flush();
+ 		int pe = sweet_rpmh_vreg_enable(st.rail[i], st.rail_mv[i]);
+ 		printf("SWEET TOUCH: rail %s %umV vote -> %d\n", st.rail[i], st.rail_mv[i], pe);
++		bb_flush();
+ 		if (pe && !st.rails_optional) {
+ 			printf("SWEET TOUCH: %s RPMh enable failed %d\n", st.rail[i], pe);
+ 			return;
+ 		}
+ 	}
+ 	bb_output(st.reset, false, 8);
++	printf("SWEET TOUCH: bb step reset low 2\n");
++	bb_flush();
+ 	touch_wait(5);
+ 	bb_output(st.reset, true, 8);
++	printf("SWEET TOUCH: bb step reset high\n");
++	bb_flush();
+ 	touch_wait(140);
+ 	bb_recover();
++	printf("SWEET TOUCH: bb step recover 2 ok\n");
++	bb_flush();
+ 	uint8_t e[SECTS_EVENT_LEN];
+ 	bool ready = false;
+ 	for (unsigned i = 0; i < 100 && !ready; ++i) {
+@@ -380,6 +399,7 @@
+ 	}
+ 	printf("SWEET TOUCH: bit-bang boot %s, ev %02x %02x %02x %02x %02x %02x %02x %02x\n",
+ 	    ready ? "complete" : "not seen", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++	bb_flush();
+ 	uint8_t boot = 0, id[5] = {0};
+ 	int be = bb_read_reg(SECTS_READ_BOOT_STATUS, &boot, 1);
+ 	int ie = bb_read_reg(SECTS_READ_DEVICE_ID, id, 5);
