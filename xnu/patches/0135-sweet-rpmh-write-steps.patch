@@ -1,0 +1,57 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -79,7 +79,11 @@
+ static bool
+ rh_sync(uint32_t off, uint32_t value)
+ {
++	printf("SWEET RPMH: sync enter off=%#x value=%#x\n", off, value);
++	rh_flush();
+ 	rh_write(rh_tcs, off, value);
++	printf("SWEET RPMH: sync wrote off=%#x\n", off);
++	rh_flush();
+ 	for (unsigned i = 0; i < 1000; ++i) {
+ 		if (rh_read(rh_tcs, off) == value) {
+ 			return true;
+@@ -307,16 +311,32 @@
+ 	rh_flush();
+ 	for (unsigned c = 0; c < 3; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+-		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+-		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
+-		    !rh_sync(cmd + RH_DATA, values[c])) {
+-			return EIO;
+-		}
+-	}
+-	if (!rh_sync(b + RH_WAIT, 7) || !rh_sync(b + RH_ENABLE, 7) ||
+-	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
+-		return EIO;
+-	}
++		printf("SWEET RPMH: cmd%u msgid\n", c);
++		rh_flush();
++		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK)) return EIO;
++		printf("SWEET RPMH: cmd%u msgid ok, addr\n", c);
++		rh_flush();
++		if (!rh_sync(cmd + RH_ADDR, address + offsets[c])) return EIO;
++		printf("SWEET RPMH: cmd%u addr ok, data\n", c);
++		rh_flush();
++		if (!rh_sync(cmd + RH_DATA, values[c])) return EIO;
++		printf("SWEET RPMH: cmd%u data ok\n", c);
++		rh_flush();
++	}
++	printf("SWEET RPMH: wait/enable\n");
++	rh_flush();
++	if (!rh_sync(b + RH_WAIT, 7)) return EIO;
++	printf("SWEET RPMH: wait ok, enable\n");
++	rh_flush();
++	if (!rh_sync(b + RH_ENABLE, 7)) return EIO;
++	printf("SWEET RPMH: enable ok, control0\n");
++	rh_flush();
++	if (!rh_sync(b + RH_CONTROL, 0)) return EIO;
++	printf("SWEET RPMH: control0 ok, controlAMC\n");
++	rh_flush();
++	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN)) return EIO;
++	printf("SWEET RPMH: controlAMC ok, trigger\n");
++	rh_flush();
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+ 	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
+ 	bool done = false, progress = false;
