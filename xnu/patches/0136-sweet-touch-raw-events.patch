@@ -1,0 +1,21 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -660,11 +660,18 @@
+  * top two bits, 12-bit x/y split over bytes 1-3, touch type in bytes 6/7.
+  * Status events (eid 1): type in bits 2-5, status id in byte 1.
+  */
++static unsigned sects_raw_dump;
++
+ static void
+ sects_event(const uint8_t *e, uint32_t *mask, int *x, int *y)
+ {
+ 	unsigned eid = e[0] & 3u;
+ 	if (eid == SECTS_EID_COORDINATE) {
++		if (sects_raw_dump < 80u) {
++			sects_raw_dump++;
++			printf("SWEET TOUCH: raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++		}
+ 		unsigned tid = (e[0] >> 2) & 0xfu, action = (e[0] >> 6) & 3u;
+ 		unsigned ttype = (((e[6] >> 6) & 3u) << 2) | ((e[7] >> 6) & 3u);
+ 		if (tid == 0 || tid > TOUCH_MAX || ttype != SECTS_TTYPE_NORMAL) {
