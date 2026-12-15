@@ -1,0 +1,24 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -201,6 +201,7 @@
+ 	bb_line(st.scl, true);
+ 	for (unsigned us = 0; !bb_level(st.scl); us++) {
+ 		if (us == 25000) {
++			printf("SWEET TOUCH: scl high timeout\n");
+ 			return ETIMEDOUT;
+ 		}
+ 		delay(1);
+@@ -339,9 +340,13 @@
+ 	    bb_rd(bb_cfg_off(st.sda)), bb_rd(bb_cfg_off(st.scl)),
+ 	    bb_rd(bb_cfg_off(st.reset)), bb_rd(bb_cfg_off(st.irq)));
+ 	bb_input(st.irq, 0);
++	printf("SWEET TOUCH: bb step irq input ok\n");
+ 	bb_output(st.reset, false, 8);
++	printf("SWEET TOUCH: bb step reset output ok\n");
+ 	bb_recover();
++	printf("SWEET TOUCH: bb step recover ok\n");
+ 	for (unsigned i = 0; i < st.nrails; ++i) {
++		printf("SWEET TOUCH: rail %s %umV voting\n", st.rail[i], st.rail_mv[i]);
+ 		int pe = sweet_rpmh_vreg_enable(st.rail[i], st.rail_mv[i]);
+ 		printf("SWEET TOUCH: rail %s %umV vote -> %d\n", st.rail[i], st.rail_mv[i], pe);
+ 		if (pe && !st.rails_optional) {
