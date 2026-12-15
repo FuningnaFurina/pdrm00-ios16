@@ -1,0 +1,354 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -97,6 +97,7 @@
+ static int touch_sleep_chan;
+ static int sweet_touch_scan;
+ static int sweet_touch_dump;
++static int sweet_touch_bb = 1;
+ 
+ static void
+ touch_wait(unsigned ms)
+@@ -108,6 +109,301 @@
+ 	delay((int)ms * 1000);
+ }
+ 
++
++/* ---- bit-bang I2C on the TLMM pins (port of instantnoodle_i2c.c) -------------------------------
++ * PDRM00's touch pins (SDA 36, SCL 37, reset 38, irq 39) are in the SOUTH tile at 0x0f500000,
++ * pin registers at 0x1000 * pin. The GENI serial engine is not used: its FIFO path is disabled
++ * on these phones and its clocks/SE setup crash this SoC. */
++
++#define BB_TILE_PA 0x0f500000ull
++#define BB_TILE_SIZE 0x100000u
++#define BB_ADDR 0x48u
++
++static vm_offset_t bb_gpio;
++static bool bb_enabled;
++static int touch_sects(void);
++
++static uint32_t
++bb_rd(unsigned off)
++{
++	return *(volatile uint32_t *)(bb_gpio + off);
++}
++
++static void
++bb_wr(unsigned off, uint32_t v)
++{
++	*(volatile uint32_t *)(bb_gpio + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static unsigned
++bb_cfg_off(unsigned pin)
++{
++	return pin * 0x1000u;
++}
++
++static unsigned
++bb_io_off(unsigned pin)
++{
++	return pin * 0x1000u + 4u;
++}
++
++static void
++bb_cfg(unsigned pin, unsigned pull, unsigned ma, bool out)
++{
++	unsigned v = pull & 3u;
++	v |= (ma / 2u - 1u) << 6;
++	if (out) {
++		v |= 1u << 9;
++	}
++	bb_wr(bb_cfg_off(pin), v);
++}
++
++static bool
++bb_level(unsigned pin)
++{
++	return (bb_rd(bb_io_off(pin)) & 1u) != 0;
++}
++
++static void
++bb_output(unsigned pin, bool high, unsigned ma)
++{
++	bb_wr(bb_io_off(pin), high ? 2u : 0u);
++	bb_cfg(pin, 3, ma, true);
++}
++
++static void
++bb_input(unsigned pin, unsigned pull)
++{
++	bb_cfg(pin, pull, 2, false);
++}
++
++static void
++bb_line(unsigned pin, bool high)
++{
++	if (high) {
++		bb_cfg(pin, 0, 2, false);
++	} else {
++		bb_wr(bb_io_off(pin), 0);
++		bb_cfg(pin, 0, 2, true);
++	}
++}
++
++static void
++bb_delay(void)
++{
++	delay(4);
++}
++
++static int
++bb_scl_high(void)
++{
++	bb_line(st.scl, true);
++	for (unsigned us = 0; !bb_level(st.scl); us++) {
++		if (us == 25000) {
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	return 0;
++}
++
++static void
++bb_start(void)
++{
++	bb_line(st.sda, true);
++	(void)bb_scl_high();
++	bb_delay();
++	bb_line(st.sda, false);
++	bb_delay();
++	bb_line(st.scl, false);
++	bb_delay();
++}
++
++static void
++bb_stop(void)
++{
++	bb_line(st.sda, false);
++	bb_delay();
++	(void)bb_scl_high();
++	bb_delay();
++	bb_line(st.sda, true);
++	bb_delay();
++}
++
++static int
++bb_tx(uint8_t byte)
++{
++	int nack;
++	for (int i = 7; i >= 0; i--) {
++		bb_line(st.sda, ((byte >> i) & 1u) != 0);
++		bb_delay();
++		(void)bb_scl_high();
++		bb_delay();
++		bb_line(st.scl, false);
++		bb_delay();
++	}
++	bb_line(st.sda, true);
++	bb_delay();
++	if (bb_scl_high() != 0) {
++		bb_line(st.scl, false);
++		return ETIMEDOUT;
++	}
++	bb_delay();
++	nack = bb_level(st.sda) ? 1 : 0;
++	bb_line(st.scl, false);
++	bb_delay();
++	return nack ? ENXIO : 0;
++}
++
++static uint8_t
++bb_rx(bool ack)
++{
++	uint8_t v = 0;
++	bb_line(st.sda, true);
++	for (int i = 7; i >= 0; i--) {
++		bb_delay();
++		(void)bb_scl_high();
++		bb_delay();
++		v = (uint8_t)((v << 1) | (bb_level(st.sda) ? 1u : 0u));
++		bb_line(st.scl, false);
++	}
++	bb_line(st.sda, !ack);
++	bb_delay();
++	(void)bb_scl_high();
++	bb_delay();
++	bb_line(st.scl, false);
++	bb_line(st.sda, true);
++	bb_delay();
++	return v;
++}
++
++static void
++bb_recover(void)
++{
++	bb_line(st.sda, true);
++	for (int i = 0; i < 9; i++) {
++		bb_line(st.scl, false);
++		bb_delay();
++		bb_line(st.scl, true);
++		bb_delay();
++	}
++	bb_stop();
++}
++
++static int
++bb_write(const uint8_t *buf, unsigned n)
++{
++	int err;
++	bb_start();
++	err = bb_tx((uint8_t)(BB_ADDR << 1));
++	for (unsigned i = 0; !err && i < n; i++) {
++		err = bb_tx(buf[i]);
++	}
++	bb_stop();
++	return err;
++}
++
++static int
++bb_read_reg(uint8_t reg, uint8_t *buf, unsigned n)
++{
++	int err;
++	bb_start();
++	err = bb_tx((uint8_t)(BB_ADDR << 1));
++	if (!err) {
++		err = bb_tx(reg);
++	}
++	if (!err) {
++		bb_start();             /* repeated start */
++		err = bb_tx((uint8_t)((BB_ADDR << 1) | 1u));
++	}
++	for (unsigned i = 0; !err && i < n; i++) {
++		buf[i] = bb_rx(i + 1u < n);
++	}
++	bb_stop();
++	return err;
++}
++
++static void
++touch_bb_run(void)
++{
++	printf("SWEET TOUCH: bit-bang I2C, SOUTH tile %#llx\n", (unsigned long long)BB_TILE_PA);
++	bb_gpio = ml_io_map((vm_offset_t)BB_TILE_PA, BB_TILE_SIZE);
++	if (!bb_gpio) {
++		printf("SWEET TOUCH: bit-bang map failed\n");
++		return;
++	}
++	st.gpio = bb_gpio;
++	bb_enabled = true;
++	printf("SWEET TOUCH: cfg sda=%#x scl=%#x reset=%#x irq=%#x\n",
++	    bb_rd(bb_cfg_off(st.sda)), bb_rd(bb_cfg_off(st.scl)),
++	    bb_rd(bb_cfg_off(st.reset)), bb_rd(bb_cfg_off(st.irq)));
++	bb_input(st.irq, 0);
++	bb_output(st.reset, false, 8);
++	bb_recover();
++	for (unsigned i = 0; i < st.nrails; ++i) {
++		int pe = sweet_rpmh_vreg_enable(st.rail[i], st.rail_mv[i]);
++		printf("SWEET TOUCH: rail %s %umV vote -> %d\n", st.rail[i], st.rail_mv[i], pe);
++		if (pe && !st.rails_optional) {
++			printf("SWEET TOUCH: %s RPMh enable failed %d\n", st.rail[i], pe);
++			return;
++		}
++	}
++	bb_output(st.reset, false, 8);
++	touch_wait(5);
++	bb_output(st.reset, true, 8);
++	touch_wait(140);
++	bb_recover();
++	uint8_t e[SECTS_EVENT_LEN];
++	bool ready = false;
++	for (unsigned i = 0; i < 100 && !ready; ++i) {
++		if (bb_read_reg(SECTS_READ_ONE_EVENT, e, SECTS_EVENT_LEN) == 0) {
++			unsigned stype = (e[0] >> 2) & 0xfu;
++			if ((e[0] & 3u) == SECTS_EID_STATUS &&
++			    (stype == SECTS_STYPE_INFO || stype == SECTS_STYPE_VENDOR) &&
++			    e[1] == SECTS_ACK_BOOT_COMPLETE) {
++				ready = true;
++				break;
++			}
++			if (e[0] != 0) {
++				break;
++			}
++		} else {
++			break;
++		}
++		touch_wait(20);
++	}
++	printf("SWEET TOUCH: bit-bang boot %s, ev %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    ready ? "complete" : "not seen", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++	uint8_t boot = 0, id[5] = {0};
++	int be = bb_read_reg(SECTS_READ_BOOT_STATUS, &boot, 1);
++	int ie = bb_read_reg(SECTS_READ_DEVICE_ID, id, 5);
++	printf("SWEET TOUCH: bb boot status err=%d %#x, id err=%d %02x %02x %02x %02x %02x\n",
++	    be, boot, ie, id[0], id[1], id[2], id[3], id[4]);
++	if (be || ie || boot != SECTS_STATUS_APP_MODE) {
++		printf("SWEET TOUCH: bit-bang chip not answering\n");
++		return;
++	}
++	const uint8_t func[2] = {SECTS_FUNC_DEFAULT, 0};
++	uint8_t f[3] = {SECTS_CMD_SET_TOUCHFUNC, func[0], func[1]};
++	(void)bb_write(f, 3);
++	uint8_t sense = SECTS_CMD_SENSE_ON;
++	(void)bb_write(&sense, 1);
++	printf("SWEET TOUCH: bit-bang running\n");
++	unsigned errors = 0;
++	for (;;) {
++		int err = touch_sects();
++		if (err) {
++			if ((errors++ % 100u) == 0) {
++				printf("SWEET TOUCH: report err=%d\n", err);
++			}
++		} else {
++			errors = 0;
++		}
++		touch_wait(10);
++	}
++}
++
+ static void
+ touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
+ {
+@@ -312,6 +608,9 @@
+ static int
+ sects_read(uint8_t reg, uint8_t *buf, unsigned len)
+ {
++	if (bb_enabled) {
++		return bb_read_reg(reg, buf, len);
++	}
+ 	return touch_read(SECTS_ADDR, reg, false, buf, len);
+ }
+ 
+@@ -325,6 +624,9 @@
+ 	for (unsigned i = 0; i < n; ++i) {
+ 		tx[1 + i] = data[i];
+ 	}
++	if (bb_enabled) {
++		return bb_write(tx, 1 + n);
++	}
+ 	return sweet_geni_msg(&st.geni, SECTS_ADDR, tx, 1 + n, NULL, 0, false);
+ }
+ 
+@@ -529,6 +831,11 @@
+ 			touch_wait(5000);
+ 		}
+ 	}
++	if (sweet_touch_bb) {
++		printf("SWEET TOUCH: delay done, bit-bang next\n");
++		touch_bb_run();
++		goto out;
++	}
+ 	if (probe == 3) {
+ 		printf("SWEET TOUCH: probe 3 fast, mapping TLMM only\n");
+ 		st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, 0x28000u);
+@@ -857,6 +1164,9 @@
+ 	if (PE_parse_boot_argn("sweetgeninoclock", &force_arg, sizeof(force_arg))) {
+ 		sweet_geni_skip_clocks = (int)force_arg;
+ 	}
++	if (PE_parse_boot_argn("sweetbb", &sweet_touch_bb, sizeof(sweet_touch_bb))) {
++		printf("SWEET TOUCH: bit-bang mode %d\n", sweet_touch_bb);
++	}
+ 	if (PE_parse_boot_argn("sweetgeniscan", &sweet_touch_scan, sizeof(sweet_touch_scan))) {
+ 		printf("SWEET TOUCH: scan mode %d\n", sweet_touch_scan);
+ 	}
