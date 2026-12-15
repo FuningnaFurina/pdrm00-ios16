@@ -1,0 +1,49 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -553,6 +553,46 @@
+ 			maxpin = pins[i];
+ 		}
+ 	}
++	if (probe >= 50) {
++		printf("SWEET TOUCH: S50 pre-map\n");
++		touch_wait(1500);
++		if (probe == 50) {
++			thread_terminate(current_thread());
++		}
++		if (probe == 51) {
++			st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000u);
++			printf("SWEET TOUCH: S51 gcc=%#llx\n", (unsigned long long)st.gcc);
++			touch_wait(1500);
++			thread_terminate(current_thread());
++		}
++		if (probe == 52) {
++			st.geni.se = ml_io_map((vm_offset_t)st.se_pa, 0x4000u);
++			printf("SWEET TOUCH: S52 se=%#llx\n", (unsigned long long)st.geni.se);
++			touch_wait(1500);
++			thread_terminate(current_thread());
++		}
++		if (probe == 53) {
++			st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000u);
++			st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, 0x28000u);
++			st.geni.se = ml_io_map((vm_offset_t)st.se_pa, 0x4000u);
++			printf("SWEET TOUCH: S53 gcc=%#llx gpio=%#llx se=%#llx\n",
++			    (unsigned long long)st.gcc, (unsigned long long)st.gpio,
++			    (unsigned long long)st.geni.se);
++			touch_wait(1500);
++			thread_terminate(current_thread());
++		}
++		if (probe == 54) {
++			st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000u);
++			st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, 0x28000u);
++			st.geni.se = ml_io_map((vm_offset_t)st.se_pa, 0x4000u);
++			printf("SWEET TOUCH: S54 mapped\n");
++			touch_wait(1500);
++			touch_dump_gpio("after map");
++			printf("SWEET TOUCH: S54 dump done\n");
++			touch_wait(1500);
++			thread_terminate(current_thread());
++		}
++	}
+ 	printf("SWEET TOUCH: mapping GCC/TLMM/SE %#llx, TLMM %#llx mux %u\n",
+ 	    st.se_pa, (unsigned long long)st.tlmm_pa, st.mux);
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
