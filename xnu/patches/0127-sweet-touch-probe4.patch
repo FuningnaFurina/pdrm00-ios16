@@ -9,11 +9,10 @@
  		printf("SWEET TOUCH: probe 3 fast, mapping TLMM only\n");
  		st.gpio = ml_io_map((vm_offset_t)st.tlmm_pa, 0x28000u);
  		printf("SWEET TOUCH: probe 3 gpio=%#llx\n", (unsigned long long)st.gpio);
-@@ -567,7 +567,22 @@
+@@ -567,6 +567,21 @@
  	if (probe) {
  		printf("SWEET TOUCH: probe 4 mapped, clocks next\n");
  	}
--	if (sweet_touch_dump) {
 +	if (probe >= 4) {
 +		printf("SWEET TOUCH: probe 4 gpio=%#llx gcc=%#llx se=%#llx\n",
 +		    (unsigned long long)st.gpio, (unsigned long long)st.gcc,
@@ -29,7 +28,6 @@
 +		printf("SWEET TOUCH: probe 4 done\n");
 +		thread_terminate(current_thread());
 +	}
-+		if (sweet_touch_dump) {
+ 		if (sweet_touch_dump) {
  			vm_offset_t w = ml_io_map(0xf000000u, 0x40000u);
  			if (!w) {
- 				printf("SWEET TOUCH: dump window map failed\n");
