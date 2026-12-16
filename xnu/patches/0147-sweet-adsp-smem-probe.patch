@@ -1,0 +1,351 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_smmu.c			standard
+ bsd/dev/sweet_mdp.c			standard
++bsd/dev/sweet_adsp.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_adsp.c b/bsd/dev/sweet_adsp.c
+--- /dev/null
++++ b/bsd/dev/sweet_adsp.c
+@@ -0,0 +1,317 @@
++/*
++ * ADSP probe, step 1 of notes/M10-audio-plan.md: the shared memory laid out
++ * by the boot loader, the audio DSP's SMP2P items and its last words.
++ * Read only: no register, no item, no reserved memory is written.
++ * kona addresses (device-report/fdt.dts): smem_region@80900000 (2 MiB),
++ * qcom,smp2p-adsp smem <0x1bb 0x1ad> (local 0, remote 2); items 443 (the
++ * DSP's), 429 (ours), 423 (its last words, qcom,smem-id of lpass 0x1a7).
++ * Boot-arg sweetadsp=0 disables the probe.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_adsp_init(void);
++
++#define ADSP_SMEM_PA          0x80900000u
++#define ADSP_SMEM_SIZE        0x200000u
++#define ADSP_US               0u
++#define ADSP_REMOTE           2u
++#define ADSP_GLOBAL           0xfffeu
++#define ADSP_TABLE_SIZE       0x1000u
++#define ADSP_MOST_PARTITIONS  64u
++#define ADSP_CANARY           0xa5a5u
++#define ADSP_ANY_ITEM         0xffffffffu
++#define ADSP_SMP2P_MAGIC      0x504d5324u
++#define ADSP_ITEM_THEIRS      443u
++#define ADSP_ITEM_OURS        429u
++#define ADSP_ITEM_CRASH       423u
++
++struct adsp_table_entry {
++	uint32_t offset, size, flags;
++	uint16_t host0, host1;
++	uint32_t cacheline, reserved[7];
++};
++struct adsp_table {
++	uint8_t magic[4];
++	uint32_t version, count, reserved[5];
++};
++struct adsp_partition {
++	uint8_t magic[4];
++	uint16_t host0, host1;
++	uint32_t size, free_uncached, free_cached, reserved[3];
++};
++struct adsp_entry {
++	uint16_t canary, item;
++	uint32_t size;
++	uint16_t padding_data, padding_header;
++	uint32_t reserved;
++};
++struct adsp_item {
++	uint32_t item, offset, size;
++};
++struct adsp_smp2p {
++	uint32_t magic, version;
++	uint16_t local, remote, total, valid;
++	uint32_t flags;
++	struct {
++		char name[16];
++		uint32_t value;
++	} entry[16];
++};
++
++static const volatile uint8_t *adsp_smem;
++static struct adsp_item adsp_found[64];
++
++static bool
++adsp_peek(uint32_t offset, void *to, uint32_t size)
++{
++	if (adsp_smem == NULL || offset > ADSP_SMEM_SIZE ||
++	    size > ADSP_SMEM_SIZE - offset) {
++		return false;
++	}
++	for (uint32_t i = 0; i < size; i++) {
++		((uint8_t *)to)[i] = adsp_smem[offset + i];
++	}
++	return true;
++}
++
++/* The partition two processors share (either order), from the "$TOC". */
++static uint32_t
++adsp_partition(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size)
++{
++	struct adsp_table table;
++	struct adsp_table_entry entry;
++	struct adsp_partition header;
++	uint32_t table_at;
++
++	table_at = ADSP_SMEM_SIZE - ADSP_TABLE_SIZE;
++	if (!adsp_peek(table_at, &table, sizeof(table)) ||
++	    memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
++	    table.count > ADSP_MOST_PARTITIONS) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < table.count; i++) {
++		if (!adsp_peek(table_at + sizeof(table) + i * sizeof(entry), &entry, sizeof(entry)) ||
++		    entry.offset == 0 || entry.size == 0) {
++			continue;
++		}
++		if (!((entry.host0 == one && entry.host1 == other) ||
++		    (entry.host0 == other && entry.host1 == one))) {
++			continue;
++		}
++		if ((uint64_t)entry.offset + entry.size > table_at ||
++		    !adsp_peek(entry.offset, &header, sizeof(header)) ||
++		    memcmp(header.magic, "$PRT", 4) != 0 || header.size != entry.size) {
++			return 0;
++		}
++		*cacheline = entry.cacheline;
++		*size = entry.size;
++		return entry.offset;
++	}
++	return 0;
++}
++
++static unsigned
++adsp_items_of(uint32_t partition, uint32_t cacheline, struct adsp_item *found,
++    unsigned max, uint32_t want)
++{
++	struct adsp_partition header;
++	struct adsp_entry entry;
++	uint32_t at, step_back;
++	unsigned count = 0;
++
++	if (partition == 0 || !adsp_peek(partition, &header, sizeof(header)) ||
++	    header.free_uncached > header.size || header.free_cached > header.size ||
++	    (uint64_t)partition + header.size > ADSP_SMEM_SIZE) {
++		return 0;
++	}
++	/* from the bottom: an entry, then its item */
++	for (at = sizeof(header); at + sizeof(entry) <= header.free_uncached;) {
++		if (!adsp_peek(partition + at, &entry, sizeof(entry)) ||
++		    entry.canary != ADSP_CANARY || entry.size > header.size ||
++		    entry.padding_data > entry.size ||
++		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
++			break;
++		}
++		if (want == ADSP_ANY_ITEM || entry.item == want) {
++			if (count < max) {
++				found[count].item = entry.item;
++				found[count].offset = partition + at + sizeof(entry) + entry.padding_header;
++				found[count].size = entry.size - entry.padding_data;
++			}
++			count++;
++		}
++		at += sizeof(entry) + entry.padding_header + entry.size;
++	}
++	/* from the top: an entry, with its item in front of it */
++	if (cacheline == 0 || (cacheline & (cacheline - 1))) {
++		return count;
++	}
++	step_back = ((uint32_t)sizeof(entry) + cacheline - 1) & ~(cacheline - 1);
++	for (at = header.size - step_back; at > header.free_cached && at < header.size;) {
++		if (!adsp_peek(partition + at, &entry, sizeof(entry)) ||
++		    entry.canary != ADSP_CANARY || entry.size > at ||
++		    entry.padding_data > entry.size || at - entry.size < header.free_cached) {
++			break;
++		}
++		if (count < max && (want == ADSP_ANY_ITEM || entry.item == want)) {
++			found[count].item = entry.item;
++			found[count].offset = partition + at - entry.size;
++			found[count].size = entry.size - entry.padding_data;
++		}
++		count += (want == ADSP_ANY_ITEM || entry.item == want);
++		if (entry.size + step_back > at) {
++			break;
++		}
++		at -= entry.size + step_back;
++	}
++	return count;
++}
++
++static uint32_t
++adsp_item(uint32_t item, uint32_t *size, uint32_t *where)
++{
++	static const uint16_t hosts[2][2] = {
++		{ ADSP_US, ADSP_REMOTE }, { ADSP_GLOBAL, ADSP_GLOBAL }
++	};
++	for (unsigned h = 0; h < 2; h++) {
++		struct adsp_item found;
++		uint32_t cacheline = 0, psize = 0;
++		uint32_t p = adsp_partition(hosts[h][0], hosts[h][1], &cacheline, &psize);
++		if (p != 0 && adsp_items_of(p, cacheline, &found, 1, item) != 0) {
++			*size = found.size;
++			if (where != NULL) {
++				*where = p;
++			}
++			return found.offset;
++		}
++	}
++	return 0;
++}
++
++static void
++adsp_show_smp2p(uint32_t item, const char *name)
++{
++	uint32_t size = 0, where = 0;
++	uint32_t at = adsp_item(item, &size, &where);
++	struct adsp_smp2p words;
++
++	if (at == 0) {
++		printf("SWEET ADSP: item %u (%s): not in smem\n", item, name);
++		return;
++	}
++	if (size < sizeof(words) || !adsp_peek(at, &words, sizeof(words))) {
++		printf("SWEET ADSP: item %u (%s): at %#x size %u too small\n", item, name, at, size);
++		return;
++	}
++	if (words.magic != ADSP_SMP2P_MAGIC) {
++		printf("SWEET ADSP: item %u (%s): part %#x at %#x size %u magic %#x (not \"$SMP\")\n",
++		    item, name, where, at, size, words.magic);
++		return;
++	}
++	char line[240];
++	int n = 0;
++	line[0] = 0;
++	for (unsigned i = 0; i < words.valid && i < 16; i++) {
++		char nm[17];
++		unsigned j;
++		for (j = 0; j < 16 && words.entry[i].name[j] != 0; j++) {
++			nm[j] = words.entry[i].name[j];
++		}
++		nm[j] = 0;
++		n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%#x",
++		    nm, words.entry[i].value);
++	}
++	printf("SWEET ADSP: item %u (%s): part %#x at %#x size %u; SMP2P v%d.%d %u->%u flags %#x valid %u/%u;%s\n",
++	    item, name, where, at, size, (int)(words.version & 0xff),
++	    (int)(words.version >> 8), (unsigned)words.local, (unsigned)words.remote,
++	    words.flags, (unsigned)words.valid, (unsigned)words.total, line);
++}
++
++static void
++adsp_show_crash(void)
++{
++	uint32_t size = 0, where = 0;
++	uint32_t at = adsp_item(ADSP_ITEM_CRASH, &size, &where);
++	char text[81];
++	uint32_t n;
++
++	if (at == 0 || size == 0) {
++		printf("SWEET ADSP: item %u (last words): not in smem\n", ADSP_ITEM_CRASH);
++		return;
++	}
++	n = size < sizeof(text) - 1 ? size : sizeof(text) - 1;
++	bzero(text, sizeof(text));
++	if (!adsp_peek(at, text, n)) {
++		printf("SWEET ADSP: item %u (last words): at %#x size %u unreadable\n",
++		    ADSP_ITEM_CRASH, at, size);
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		if (text[i] < 0x20 || text[i] > 0x7e) {
++			text[i] = '.';
++		}
++	}
++	printf("SWEET ADSP: item %u (last words): part %#x at %#x size %u: \"%s\"\n",
++	    ADSP_ITEM_CRASH, where, at, size, text);
++}
++
++static void
++adsp_run(void)
++{
++	uint32_t cacheline = 0, psize = 0, part;
++	struct adsp_partition header;
++	unsigned count;
++
++	adsp_smem = (const volatile uint8_t *)ml_io_map(ADSP_SMEM_PA, ADSP_SMEM_SIZE);
++	if (adsp_smem == NULL) {
++		printf("SWEET ADSP: smem map failed\n");
++		return;
++	}
++	part = adsp_partition(ADSP_US, ADSP_REMOTE, &cacheline, &psize);
++	if (part == 0) {
++		printf("SWEET ADSP: no partition for 0 and 2 in smem at %#x\n", ADSP_SMEM_PA);
++		return;
++	}
++	bzero(&header, sizeof(header));
++	if (!adsp_peek(part, &header, sizeof(header))) {
++		printf("SWEET ADSP: partition header unreadable\n");
++		return;
++	}
++	count = adsp_items_of(part, cacheline, adsp_found, 64, ADSP_ANY_ITEM);
++	printf("SWEET ADSP: partition 0-2 at %#x size %#x free_uncached %#x free_cached %#x cacheline %#x: %u items\n",
++	    part, psize, header.free_uncached, header.free_cached, cacheline, count);
++	for (unsigned i = 0; i < count && i < 64; ) {
++		char line[240];
++		int at = 0;
++		line[0] = 0;
++		for (unsigned k = 0; k < 10 && i < count && i < 64; k++, i++) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, " %u (%u)",
++			    adsp_found[i].item, adsp_found[i].size);
++		}
++		printf("SWEET ADSP:  items:%s\n", line);
++	}
++	adsp_show_smp2p(ADSP_ITEM_THEIRS, "theirs");
++	adsp_show_smp2p(ADSP_ITEM_OURS, "ours");
++	adsp_show_smp2p(ADSP_ITEM_CRASH, "last words");
++	adsp_show_crash();
++	printf("SWEET ADSP: probe done\n");
++}
++
++void
++sweet_adsp_init(void)
++{
++	int enabled = 1;
++
++	(void)PE_parse_boot_argn("sweetadsp", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("SWEET ADSP: disabled (sweetadsp=0)\n");
++		return;
++	}
++	adsp_run();
++}
++#endif
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_adsp_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -660,6 +661,7 @@
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	sweet_adsp_init();
+ 	return 0;
+ }
+ 
