@@ -1,0 +1,219 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -86,11 +86,16 @@
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks; keys retain their own lanes. */
++	/* Restrict access to the battery blocks; keys retain their own lanes.
++	 * SID 0: PM6150/PM6150L battery (sweet).
++	 * SID 2: PM8150B charger 0x10-0x16 and fg-gen4 0x40-0x43 (pdrm00). */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	bool allowed = sid == 0 ?
++	    (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
++	    peripheral == 0x13 || peripheral == 0x48) :
++	    (sid == 2 && ((peripheral >= 0x10 && peripheral <= 0x16) ||
++	    (peripheral >= 0x40 && peripheral <= 0x43)));
++	if (!sp_ready || !out || !allowed || addr > 0xffffu) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -2,6 +2,10 @@
+  * Built-in iOS battery bring-up service. Default: 100%, AC, not charging.
+  * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
++ * pdrm00: PM8150B (SPMI SID 2, qpnp-smb5 + fg-gen4), read-only: presence
++ * 0x1210/0x4210/0x4107, VBAT 0x41a0 (+shadow 0x41a6), IBAT 0x41a2 (+shadow
++ * 0x41a8), MONOTONIC_SOC 0x4009 (+shadow 0x400a), USB 0x1310, DCIN 0x1410,
++ * path 0x110b, charge state 0x1006, error 0x1007, therm 0x100d.
+  * See report.md for binary evidence, register provenance and integration.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -28,14 +32,18 @@
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+ 	int fLastMode;
++	bool fPm8150b;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
+ 	void poll(void);
++	void pollPm8150b(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
++	static bool readPairedWord(unsigned sid, unsigned address,
++	    unsigned shadow, uint16_t *value);
+ 	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+@@ -72,6 +80,7 @@
+ 		}
+ 	}
+ 	fLastMode = -1;
++	fPm8150b = false;
+ 	return true;
+ }
+ 
+@@ -151,10 +160,11 @@
+ 		legacy->release();
+ 	}
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+-	int mode = measured ? 1 : 0;
++	int mode = measured ? (fPm8150b ? 2 : 1) : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    mode == 2 ? "PM8150B fg-gen4" :
++		    mode == 1 ? "PM6150 / estimated SOC" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -183,6 +193,28 @@
+ 	return false;
+ }
+ 
++/* PM8150B fg-gen4 BATT_INFO/SOC: whole word must equal its shadow copy.
++ * Linux retries up to 5 times; the shadow moves 6 bytes after the value. */
++bool
++SweetBattery::readPairedWord(unsigned sid, unsigned address,
++    unsigned shadow, uint16_t *value)
++{
++	for (unsigned attempt = 0; attempt < 5; ++attempt) {
++		uint8_t lo, hi, slo, shi;
++		if (sweet_spmi_read(sid, address, &lo) ||
++		    sweet_spmi_read(sid, address + 1, &hi) ||
++		    sweet_spmi_read(sid, shadow, &slo) ||
++		    sweet_spmi_read(sid, shadow + 1, &shi)) {
++			return false;
++		}
++		if (lo == slo && hi == shi) {
++			*value = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
++			return true;
++		}
++	}
++	return false;
++}
++
+ unsigned
+ SweetBattery::estimatePercent(unsigned mv)
+ {
+@@ -206,6 +238,10 @@
+ void
+ SweetBattery::poll(void)
+ {
++	if (fPm8150b) {
++		pollPm8150b();
++		return;
++	}
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -247,6 +283,81 @@
+ }
+ 
+ void
++SweetBattery::pollPm8150b(void)
++{
++	uint8_t present = 0, missing = 0, missingInfo = 0, usb = 0, dcin = 0;
++	uint8_t path = 0, charger = 0, error = 0, temperature = 0;
++	uint16_t rawVoltage = 0;
++	bool valid = fReal &&
++	    !sweet_spmi_read(2, 0x1210, &present) && !(present & 0x20u) &&
++	    !sweet_spmi_read(2, 0x4210, &missing) && !(missing & 1u) &&
++	    !sweet_spmi_read(2, 0x4107, &missingInfo) && !(missingInfo & 7u) &&
++	    readPairedWord(2, 0x41a0, 0x41a6, &rawVoltage) &&
++	    !sweet_spmi_read(2, 0x1310, &usb) &&
++	    !sweet_spmi_read(2, 0x1410, &dcin) &&
++	    !sweet_spmi_read(2, 0x110b, &path) &&
++	    !sweet_spmi_read(2, 0x1006, &charger) &&
++	    !sweet_spmi_read(2, 0x1007, &error) &&
++	    !sweet_spmi_read(2, 0x100d, &temperature);
++	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 122070u) / 1000000u) : 0;
++	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
++	valid = valid && mv >= 2800 && mv <= 4600;
++	if (!valid) {
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
++	/* BATT_SOC_FG_MONOTONIC_SOC (0x4009) equals its shadow (0x400a) when
++	 * not torn; 0..255 maps to 0..100 with the Linux fg-gen4 curve. */
++	bool socValid = false;
++	unsigned socRaw = 0;
++	uint8_t s1 = 0, s2 = 0;
++	for (unsigned attempt = 0; attempt < 5; ++attempt) {
++		if (sweet_spmi_read(2, 0x4009, &s1) || sweet_spmi_read(2, 0x400a, &s2)) {
++			break;
++		}
++		if (s1 == s2) {
++			socValid = true;
++			socRaw = s1;
++			break;
++		}
++	}
++	unsigned socPercent = 0;
++	if (socValid) {
++		if (socRaw == 0) {
++			socPercent = 0;
++		} else if (socRaw >= 250) {
++			socPercent = 100;
++		} else {
++			socPercent = (socRaw - 1u) * 98u / 253u + 1u;
++		}
++	}
++	bool usbPresent = (usb & 0x10u) != 0;
++	bool dcPresent = (dcin & 0x10u) != 0;
++	bool external = usbPresent || dcPresent;
++	bool capable = external && (path & 1u) && !(path & 0x40u) &&
++	    (((path & 0x10u) && usbPresent) || ((path & 0x08u) && dcPresent));
++	unsigned state = charger & 7u;
++	bool charging = capable && state >= 1 && state <= 4 &&
++	    !(error & 2u) && !(temperature & 0x0cu);
++	/* Inhibit (0) does not by itself establish full capacity. */
++	bool full = external && state == 5 && !(error & 2u);
++	int ma = 0;
++	uint16_t rawCurrent = 0;
++	bool currentValid = readPairedWord(2, 0x41a2, 0x41a8, &rawCurrent) &&
++	    rawCurrent != 0x8000;
++	if (currentValid) {
++		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
++		/* Hardware: negative=charging; IOPMPowerSource: positive=charging. */
++		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
++	}
++	unsigned percent = socValid ? socPercent : estimatePercent(mv);
++	if (full) {
++		percent = 100;
++	}
++	publish(percent, mv, ma, external, capable, charging, full, true, currentValid);
++}
++
++void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+@@ -265,6 +376,19 @@
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (fReal) {
++		uint8_t type = 0, soc = 0, socShadow = 0;
++		/* PM6150/PM6150L signature (sweet) first, then PM8150B (pdrm00). */
++		if (!sweet_spmi_read(0, 0x4804, &type) && type == 0x0d) {
++			fPm8150b = false;
++		} else if (!sweet_spmi_read(2, 0x4009, &soc) &&
++		    !sweet_spmi_read(2, 0x400a, &socShadow)) {
++			fPm8150b = true;
++		} else {
++			fReal = false;
++			IOLog("SWEET BATTERY: no known gauge found; static fallback\n");
++		}
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
