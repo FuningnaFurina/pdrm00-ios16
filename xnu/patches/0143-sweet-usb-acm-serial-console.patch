@@ -1,0 +1,191 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -92,6 +92,7 @@
+ static uint32_t const *usb_ssphy_seq;
+ static unsigned usb_ssphy_nseq;
+ static uint32_t usb_hsphy_reset, usb_hsphy_override[8], usb_hsphy_noverride;
++static bool usb_acm_mode;   /* sweetusb=3: CDC-ACM serial log instead of CDC-ECM */
+ 
+ #define DWC3_SIZE               0x0000d000
+ #define QUSB2_SIZE              0x00000400
+@@ -376,8 +377,10 @@
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
+-	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
++	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device
++	 * (CDC-ECM), 3 the same gadget as CDC-ACM (serial log on a COM port) */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	usb_acm_mode = (enabled == 3);
+ 	PE_parse_boot_argn("sweetusbpace", &usb_pace_ms, sizeof(usb_pace_ms));
+ 	if (!enabled) {
+ 		return;
+@@ -573,6 +576,7 @@
+ 	uint32_t    events;
+ 	bool        configured;
+ 	uint8_t     data_alt;       /* data interface alternate setting */
++	bool        acm;            /* CDC-ACM serial log (boot-arg sweetusb=3) */
+ 	/* network */
+ 	ifnet_t     ifp;
+ 	lck_mtx_t  *lock;           /* TX ring and TX endpoint */
+@@ -693,6 +697,20 @@
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
++/* CDC-ACM (serial) function: a COM port on Windows (usbser.sys); same endpoints */
++static const uint8_t ud_cfg_desc_acm[76] = {
++	9, 2, 76, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* comm interface 0: CDC ACM */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x01, 0x00, 0x01,                      /* call management */
++	4, 0x24, 0x02, 0x02,                            /* ACM: line coding + control line state */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes, 2^(9-1) uframes */
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 0: no endpoints */
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 1: two bulk endpoints */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
++};
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
+ 	NULL, "ios-sweet", "Sweet iOS (USB Ethernet)", "0001", "02005E77EE01",
+@@ -756,8 +774,10 @@
+ 	}
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
+-	ud_rx_arm();
+-	printf("SWEET USB: ECM endpoints configured\n");
++	if (!ud.acm) {
++		ud_rx_arm();
++	}
++	printf("SWEET USB: %s endpoints configured\n", ud.acm ? "ACM" : "ECM");
+ }
+ 
+ static void
+@@ -774,14 +794,46 @@
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+-		ok = (length == 0);
++	if ((type & 0x60) == 0x20) {    /* class request */
++		if (ud.acm) {
++			switch (req) {
++			case 0x20:              /* SET_LINE_CODING (accept and ignore data) */
++			case 0x22:              /* SET_CONTROL_LINE_STATE */
++			case 0x23:              /* SEND_BREAK */
++				ok = (length == 0 || (req == 0x20 && !ud.data_in));
++				break;
++			case 0x21:              /* GET_LINE_CODING: 115200 8N1 */
++				if (ud.data_in && length >= 7) {
++					data[0] = 0x00; data[1] = 0xc2; data[2] = 0x01; data[3] = 0x00;
++					data[4] = 0;    /* 1 stop bit */
++					data[5] = 0;    /* no parity */
++					data[6] = 8;    /* 8 data bits */
++					n = 7;
++				} else {
++					ok = false;
++				}
++				break;
++			default:
++				ok = (length == 0);
++				break;
++			}
++		} else {
++			ok = (length == 0);    /* e.g. SET_ETHERNET_PACKET_FILTER */
++		}
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+ 		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 2:
++			if (ud.acm) {
++				memcpy(data, ud_cfg_desc_acm, sizeof(ud_cfg_desc_acm));
++				n = sizeof(ud_cfg_desc_acm);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc));
++				n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -802,8 +854,12 @@
+ 		if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+ 			if (value == 1 && ud.configured) {
+-				ud_notify_connected();
+-				ud_link_event(true);
++				if (ud.acm) {
++					printf("SWEET USB: ACM data interface enabled\n");
++				} else {
++					ud_notify_connected();
++					ud_link_event(true);
++				}
+ 			}
+ 		}
+ 	} else if (req == 10) {         /* GET_INTERFACE */
+@@ -1078,6 +1134,10 @@
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
++		if (ud.acm) {
++			ud.tx_busy = false;
++			return;
++		}
+ 		lck_mtx_lock(ud.lock);
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+@@ -1169,8 +1229,19 @@
+ 	to.sin_port = htons(5140);
+ 	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
+ 	for (;;) {
+-		ud_sleep_ms(100);
++		ud_sleep_ms(ud.acm ? 20 : 100);
+ 		if (!ud.configured) {
++			continue;
++		}
++		if (ud.acm) {
++			/* CDC-ACM: bulk IN is the console byte stream (up to 511 bytes a packet) */
++			if (!ud.tx_busy) {
++				uint32_t a = sweet_log_copy(&pos, (char *)(ud.dma + UD_TX), 511);
++				if (a > 0) {
++					ud.tx_busy = true;
++					ud_start(EP_TX, UD_TX, a, TRBCTL_NORMAL);
++				}
++			}
+ 			continue;
+ 		}
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+@@ -1227,7 +1298,10 @@
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+-	ud_if_create();
++	ud.acm = usb_acm_mode;
++	if (!ud.acm) {
++		ud_if_create();
++	}
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+@@ -1329,7 +1403,7 @@
+ 		    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
+ 	}
+ 
+-	printf("SWEET USB: run\n");
++	printf("SWEET USB: run (%s)\n", ud.acm ? "CDC-ACM serial log" : "CDC-ECM network");
+ 	usb_pace();
+ 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+@@ -1341,7 +1415,7 @@
+ 	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+-	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (livelog && (ud.ifp != NULL || ud.acm) && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
