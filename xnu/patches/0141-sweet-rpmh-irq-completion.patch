@@ -1,0 +1,18 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -337,6 +337,15 @@
+ 	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN)) return EIO;
+ 	printf("SWEET RPMH: controlAMC ok, trigger\n");
+ 	rh_flush();
++	/*
++	 * The completion latch for this TCS only asserts while its IRQ_EN bit is
++	 * set.  Re-enable the bit before triggering so a fast transaction cannot
++	 * finish before the first poll and get mistaken for a timeout (the old
++	 * code only watched for an execution transition and raced with it).
++	 */
++	if (!rh_sync(RH_IRQ_EN, irq_en | bit)) return EIO;
++	printf("SWEET RPMH: irq enabled for completion, trigger\n");
++	rh_flush();
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+ 	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
+ 	bool done = false, progress = false;
