@@ -1,0 +1,216 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6,8 +6,12 @@
+  *   gpio-ppid   PPID of the PMIC GPIO block that carries a volume key
+  *   gpio-base   register base of that GPIO (status at +0x10, active low)
+  *   gpio-key    which key the GPIO is, 1 = volume up, 2 = volume down
+- *   resin-key   which key RESIN is, 1 or 2
++ *   gpio2-ppid  optional second SPMI GPIO page for the other volume key
++ *   gpio2-key   which key the second GPIO is, 1 or 2
++ *   resin-key   which key RESIN is, 1 or 2, or 0 when RESIN is unused
+  * sweet: volume-up is PM6150L SID 4 GPIO2, RESIN is volume-down.
++ * pdrm00: volume-up is PM8150 (SID 0) GPIO6 (ppid 0xc5) and volume-down
++ * is PM8150 GPIO7 (ppid 0xc6), both on the same pinctrl page 0xc000.
+  * PMIC access is READ ONLY: the sole MMIO write issues EXT_READL on an
+  * observer channel. No PMIC config, IRQ acknowledge or reset writes exist.
+  */
+@@ -32,17 +36,13 @@
+ #define KEYS_NO_APID     0xffffu
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg;
+-static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+-static uint32_t keys_gpio_base, keys_gpio_key, keys_resin_key;
++static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID,
++    keys_gpio2_apid = KEYS_NO_APID;
++static uint32_t keys_gpio_base, keys_gpio_key, keys_gpio2_key, keys_resin_key;
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+ static int keys_sleep_chan;
+ 
+-#define KEYS_PROBE_PAGES 12
+-static uint16_t keys_probe_apid[KEYS_PROBE_PAGES];
+-static uint8_t keys_probe_ok[KEYS_PROBE_PAGES];
+-static uint8_t keys_probe_rt[KEYS_PROBE_PAGES];
+-
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -94,6 +94,22 @@
+ 	return false;
+ }
+ 
++
++/* A GPIO pin is only usable if firmware left it enabled as an input. */
++static bool
++keys_pin_ready(uint16_t apid)
++{
++	uint8_t mode = 0, en = 0, subtype = 0;
++	if (apid == KEYS_NO_APID || !keys_read(apid, 0x05u, &subtype) ||
++	    !keys_read(apid, 0x40u, &mode) || !keys_read(apid, 0x46u, &en) ||
++	    !(en & 0x80u)) {
++		return false;
++	}
++	unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
++	    mode & 3u : (mode >> 4) & 7u;
++	return dir == 0 || dir == 2;
++}
++
+ static void
+ keys_wait(void)
+ {
+@@ -123,37 +139,41 @@
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+-		uint8_t pon = 0, gpio = 0;
++		uint8_t pon = 0, gpio = 0, gpio2 = 0;
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 		bool gok = keys_read(keys_gpio_apid, keys_gpio_base + 0x10u, &gpio);
++		bool g2ok = keys_read(keys_gpio2_apid, keys_gpio_base + 0x10u, &gpio2);
+ 		int now[3] = {!!(pon & 1u), 0, 0};
+-		now[keys_gpio_key] = !(gpio & 1u);
+-		now[keys_resin_key] = !!(pon & 2u);
+-		if (!pok || !gok) {
++		bool ok[3] = {pok, false, false};
++		if (keys_gpio_key) {
++			now[keys_gpio_key] = !(gpio & 1u);
++			ok[keys_gpio_key] = gok;
++		}
++		if (keys_gpio2_key) {
++			now[keys_gpio2_key] = !(gpio2 & 1u);
++			ok[keys_gpio2_key] = g2ok;
++		}
++		if (keys_resin_key) {
++			now[keys_resin_key] = !!(pon & 2u);
++			ok[keys_resin_key] = pok;
++		}
++		if (!pok || (keys_gpio_apid != KEYS_NO_APID && !gok) ||
++		    (keys_gpio2_apid != KEYS_NO_APID && !g2ok)) {
+ 			if ((errors++ % 250u) == 0) {
+-				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+-				    pok, gok, keys_last_status);
++				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d gpio2-ok=%d arb-status=%#x\n",
++				    pok, gok, g2ok, keys_last_status);
+ 			}
+ 		} else {
+ 			errors = 0;
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k == (int)keys_gpio_key ? gok : pok) && now[k] != state[k]) {
++			if (ok[k] && now[k] != state[k]) {
+ 				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio=%#x\n",
+-				    k, state[k], pon, gpio);
++				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio=%#x gpio2=%#x\n",
++				    k, state[k], pon, gpio, gpio2);
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
+-		for (uint32_t p = 0; p < KEYS_PROBE_PAGES; ++p) {
+-			uint8_t rt = 0;
+-			if (keys_probe_ok[p] &&
+-			    keys_read(keys_probe_apid[p], 0x10u, &rt) && rt != keys_probe_rt[p]) {
+-				keys_probe_rt[p] = rt;
+-				printf("SWEET KEYS: probe page=%#x apid=%u rt=%#x\n",
+-				    0xc0u + p, keys_probe_apid[p], rt);
+-			}
+-		}
+ 		keys_wait();
+ 	}
+ }
+@@ -179,13 +199,17 @@
+ 	}
+ 	uint32_t pon_ppid = keys_prop(node, "pon-ppid", 0x008);
+ 	uint32_t gpio_ppid = keys_prop(node, "gpio-ppid", 0);
++	uint32_t gpio2_ppid = keys_prop(node, "gpio2-ppid", 0);
+ 	keys_gpio_base = keys_prop(node, "gpio-base", 0);
+-	keys_gpio_key = keys_prop(node, "gpio-key", 1);
+-	keys_resin_key = keys_prop(node, "resin-key", 2);
+-	if (keys_gpio_key < 1 || keys_gpio_key > 2 || keys_resin_key < 1 ||
+-	    keys_resin_key > 2 || keys_gpio_key == keys_resin_key) {
+-		printf("SWEET KEYS: bad /sweet-keys key mapping gpio=%u resin=%u\n",
+-		    keys_gpio_key, keys_resin_key);
++	keys_gpio_key = gpio_ppid ? keys_prop(node, "gpio-key", 1) : 0;
++	keys_gpio2_key = gpio2_ppid ? keys_prop(node, "gpio2-key", 2) : 0;
++	keys_resin_key = keys_prop(node, "resin-key", 0);
++	if (keys_gpio_key > 2 || keys_gpio2_key > 2 || keys_resin_key > 2 ||
++	    (keys_gpio_key && keys_gpio_key == keys_gpio2_key) ||
++	    (keys_gpio_key && keys_gpio_key == keys_resin_key) ||
++	    (keys_gpio2_key && keys_gpio2_key == keys_resin_key)) {
++		printf("SWEET KEYS: bad /sweet-keys key mapping gpio=%u gpio2=%u resin=%u\n",
++		    keys_gpio_key, keys_gpio2_key, keys_resin_key);
+ 		return;
+ 	}
+ 	keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
+@@ -205,55 +229,32 @@
+ 	}
+ 	keys_pon_apid = keys_find_apid((uint16_t)pon_ppid, count);
+ 	keys_gpio_apid = gpio_ppid ? keys_find_apid((uint16_t)gpio_ppid, count) : KEYS_NO_APID;
+-	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
++	keys_gpio2_apid = gpio2_ppid ? keys_find_apid((uint16_t)gpio2_ppid, count) : KEYS_NO_APID;
++	uint8_t pon = 0, gpio = 0, gpio2 = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 	bool gok = keys_read(keys_gpio_apid, keys_gpio_base + 0x10u, &gpio);
+-	bool mok = keys_read(keys_gpio_apid, keys_gpio_base + 0x40u, &mode);
+-	bool eok = keys_read(keys_gpio_apid, keys_gpio_base + 0x46u, &en);
+-	bool sok = keys_read(keys_gpio_apid, keys_gpio_base + 0x05u, &subtype);
+-	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio-apid=%u (ppid %#x base %#x) pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
++	bool g2ok = keys_read(keys_gpio2_apid, keys_gpio_base + 0x10u, &gpio2);
++	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio-apid=%u (ppid %#x base %#x) pon=%#x/%d gpio=%#x/%d\n",
+ 	    keys_version, count, keys_pon_apid, keys_gpio_apid, gpio_ppid, keys_gpio_base,
+-	    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
++	    pon, pok, gpio, gok);
++	if (gpio2_ppid) {
++		printf("SWEET KEYS: gpio2-apid=%u (ppid %#x) gpio2=%#x/%d\n",
++		    keys_gpio2_apid, gpio2_ppid, gpio2, g2ok);
++	}
+ 	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+-	unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
+-	    mode & 3u : (mode >> 4) & 7u;
+-	if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0 && dir != 2)) {
++	if (keys_gpio_apid != KEYS_NO_APID && !keys_pin_ready(keys_gpio_apid)) {
+ 		printf("SWEET KEYS: gpio not confirmed enabled as input; key %u withheld, PMIC unchanged\n",
+ 		    keys_gpio_key);
+ 		keys_gpio_apid = KEYS_NO_APID;
+ 	}
+-	if (!pok && !gok) {
+-		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
++	if (keys_gpio2_apid != KEYS_NO_APID && !keys_pin_ready(keys_gpio2_apid)) {
++		printf("SWEET KEYS: gpio2 not confirmed enabled as input; key %u withheld, PMIC unchanged\n",
++		    keys_gpio2_key);
++		keys_gpio2_apid = KEYS_NO_APID;
+ 	}
+-	for (int i = 0; i < 512; ++i) {
+-		uint32_t map = keys_rd(keys_core, 0x900u + 4u * (uint32_t)i);
+-		uint32_t ppid = (map >> 8) & 0xfffu;
+-		if (ppid >= 0xc0u && ppid <= 0xcbu) {
+-			uint32_t owner = keys_rd(keys_cnfg, 0x700u + 4u * (uint32_t)i) & 7u;
+-			printf("SWEET KEYS: apidmap i=%d map=%#x ppid=%#x owner=%u\n",
+-			    i, map, ppid, owner);
+-		}
+-	}
+-	for (uint32_t p = 0; p < KEYS_PROBE_PAGES; ++p) {
+-		uint16_t apid = keys_find_apid((uint16_t)(0xc0u + p), count);
+-		uint8_t sub = 0, st = 0, rt = 0, mode = 0, en = 0;
+-		keys_probe_apid[p] = apid;
+-		keys_probe_ok[p] = 0;
+-		if (apid == KEYS_NO_APID) {
+-			printf("SWEET KEYS: page %#x no apid\n", 0xc0u + p);
+-			continue;
+-		}
+-		bool ok_sub = keys_read(apid, 0x05u, &sub);
+-		bool ok_st = keys_read(apid, 0x08u, &st);
+-		bool ok_rt = keys_read(apid, 0x10u, &rt);
+-		bool ok_mode = keys_read(apid, 0x40u, &mode);
+-		bool ok_en = keys_read(apid, 0x46u, &en);
+-		keys_probe_ok[p] = ok_rt ? 1 : 0;
+-		keys_probe_rt[p] = rt;
+-		printf("SWEET KEYS: page %#x apid=%d sub=%#x/%d st=%#x/%d rt=%#x/%d mode=%#x/%d en=%#x/%d\n",
+-		    0xc0u + p, apid, sub, ok_sub, st, ok_st, rt, ok_rt, mode, ok_mode, en, ok_en);
++	if (!pok && !gok && !g2ok) {
++		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+ 	}
+-	printf("SWEET KEYS: probe polling start\n");
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
