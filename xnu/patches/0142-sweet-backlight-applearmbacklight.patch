@@ -1,0 +1,322 @@
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -0,0 +1,233 @@
++/*
++ * Built-in backlight service (AppleARMBacklight) for SWEET: publishes the
++ * iOS 16 brightness protocol that CoreBrightness/backboardd look for
++ * (backlight-control, IODisplayParameters.brightness, BrightnessMilliNits,
++ * the marketing table and calibration parameters) and accepts
++ * brightness / brightness-nits + FadePeriod writes.  This AMOLED panel has
++ * no backlight IC on this board: the requested 11-bit level (0..2047) is a
++ * gain the AppleCLCD present path (SweetFramebuffer.cpp) applies to each
++ * pixel as it copies the layers into the panel memory; the fade runs on
++ * the 60 Hz vsync.  Written after the UniXNU-sheng AppleARMBacklight.cpp
++ * reference.  No sandbox grant is needed here: the board's sandbox policy
++ * (0050) lets backboardd set these properties.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++
++#define SWEET_BL_MAX_LEVEL      2047u
++#define SWEET_BL_MIN_NITS       2u
++#define SWEET_BL_MID_NITS       140u
++#define SWEET_BL_MAX_NITS       500u
++
++static uint32_t sweet_bl_level = SWEET_BL_MAX_LEVEL;
++static uint32_t sweet_bl_from = SWEET_BL_MAX_LEVEL;
++static uint32_t sweet_bl_target = SWEET_BL_MAX_LEVEL;
++static uint64_t sweet_bl_start;         /* absolute time of the request */
++static uint64_t sweet_bl_period;        /* fade duration, absolute time */
++
++/* Called every vsync (SweetFramebuffer.cpp): advance the fade. */
++extern "C" uint32_t
++sweet_bl_tick(uint64_t now)
++{
++	if (sweet_bl_level != sweet_bl_target) {
++		if (sweet_bl_period == 0 || now - sweet_bl_start >= sweet_bl_period) {
++			sweet_bl_level = sweet_bl_target;
++		} else {
++			int64_t elapsed = (int64_t)(now - sweet_bl_start);
++			int64_t delta = (int64_t)sweet_bl_target - (int64_t)sweet_bl_from;
++			int64_t v = (int64_t)sweet_bl_from + (delta * elapsed) / (int64_t)sweet_bl_period;
++			sweet_bl_level = v <= 0 ? 0 :
++			    ((uint64_t)v >= SWEET_BL_MAX_LEVEL ? SWEET_BL_MAX_LEVEL : (uint32_t)v);
++		}
++	}
++	return sweet_bl_level;
++}
++
++/* 0..256, applied as a per-channel gain on the panel pixels. */
++extern "C" uint32_t
++sweet_bl_gain(void)
++{
++	return (sweet_bl_level * 256u) / SWEET_BL_MAX_LEVEL;
++}
++
++/* Signed 16.16 nits -> level; a lit panel never rounds down to off. */
++static uint32_t
++sweet_bl_level_for_nits(int32_t fixed)
++{
++	if (fixed <= 0) {
++		return 0;
++	}
++	const uint64_t scale = (uint64_t)SWEET_BL_MAX_NITS << 16;
++	uint64_t scaled = ((uint64_t)fixed * SWEET_BL_MAX_LEVEL + scale / 2) / scale;
++	return scaled < 1 ? 1 :
++	    (scaled >= SWEET_BL_MAX_LEVEL ? SWEET_BL_MAX_LEVEL : (uint32_t)scaled);
++}
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	void publish(uint32_t value);
++	void publishCalibration(void);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publish(uint32_t value)
++{
++	OSDictionary *parameters = OSDictionary::withCapacity(2);
++	OSDictionary *brightness = OSDictionary::withCapacity(3);
++	OSDictionary *milliNits = OSDictionary::withCapacity(3);
++	OSNumber *min = OSNumber::withNumber(0ULL, 32);
++	OSNumber *max = OSNumber::withNumber((uint64_t)SWEET_BL_MAX_LEVEL, 32);
++	OSNumber *current = OSNumber::withNumber((uint64_t)value, 32);
++	OSNumber *minMilli = OSNumber::withNumber((uint64_t)SWEET_BL_MIN_NITS * 1000u, 32);
++	OSNumber *maxMilli = OSNumber::withNumber((uint64_t)SWEET_BL_MAX_NITS * 1000u, 32);
++	OSNumber *currentMilli = OSNumber::withNumber(
++	    ((uint64_t)value * SWEET_BL_MAX_NITS * 1000u) / SWEET_BL_MAX_LEVEL, 32);
++	if (parameters != NULL && brightness != NULL && milliNits != NULL &&
++	    min != NULL && max != NULL && current != NULL &&
++	    minMilli != NULL && maxMilli != NULL && currentMilli != NULL) {
++		brightness->setObject("min", min);
++		brightness->setObject("max", max);
++		brightness->setObject("value", current);
++		milliNits->setObject("min", minMilli);
++		milliNits->setObject("max", maxMilli);
++		milliNits->setObject("value", currentMilli);
++		parameters->setObject("brightness", brightness);
++		parameters->setObject("BrightnessMilliNits", milliNits);
++		setProperty("IODisplayParameters", parameters);
++	}
++	OSSafeReleaseNULL(currentMilli);
++	OSSafeReleaseNULL(maxMilli);
++	OSSafeReleaseNULL(minMilli);
++	OSSafeReleaseNULL(current);
++	OSSafeReleaseNULL(max);
++	OSSafeReleaseNULL(min);
++	OSSafeReleaseNULL(milliNits);
++	OSSafeReleaseNULL(brightness);
++	OSSafeReleaseNULL(parameters);
++}
++
++void
++AppleARMBacklight::publishCalibration(void)
++{
++	const int32_t table[] = {
++		(int32_t)(SWEET_BL_MIN_NITS << 16),
++		(int32_t)(SWEET_BL_MID_NITS << 16),
++		(int32_t)(SWEET_BL_MAX_NITS << 16),
++	};
++	OSData *marketing = OSData::withBytes(table, sizeof(table));
++	if (marketing != NULL) {
++		setProperty("backlight-marketing-table", marketing);
++		marketing->release();
++	}
++	OSData *lmax = OSData::withBytes(&table[2], sizeof(table[2]));
++	if (lmax != NULL) {
++		setProperty("LmaxProduct", lmax);
++		lmax->release();
++	}
++	OSNumber *lmin = OSNumber::withNumber((uint64_t)SWEET_BL_MIN_NITS, 32);
++	if (lmin != NULL) {
++		setProperty("LminProduct", lmin);
++		lmin->release();
++	}
++	OSNumber *lmid = OSNumber::withNumber((uint64_t)SWEET_BL_MID_NITS, 32);
++	if (lmid != NULL) {
++		setProperty("LmidProduct", lmid);
++		lmid->release();
++	}
++	OSDictionary *calibration = OSDictionary::withCapacity(6);
++	if (calibration == NULL) {
++		return;
++	}
++	const struct {
++		const char *key;
++		uint32_t nits;
++	} fields[] = {
++		{ "lMinProduct", SWEET_BL_MIN_NITS },
++		{ "lMidProduct", SWEET_BL_MID_NITS },
++		{ "lMaxProduct", SWEET_BL_MAX_NITS },
++		{ "lMinPanel", SWEET_BL_MIN_NITS },
++		{ "lMidPanel", SWEET_BL_MID_NITS },
++		{ "lMaxPanel", SWEET_BL_MAX_NITS },
++	};
++	for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
++		OSNumber *number = OSNumber::withNumber((uint64_t)fields[i].nits << 16, 32);
++		if (number != NULL) {
++			calibration->setObject(fields[i].key, number);
++			number->release();
++		}
++	}
++	setProperty("backlight-calibration-parameters", calibration);
++	calibration->release();
++}
++
++bool
++AppleARMBacklight::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty("backlight-control", kOSBooleanTrue);
++	publishCalibration();
++	publish(sweet_bl_level);
++	registerService();
++	IOLog("SWEET BACKLIGHT: AppleARMBacklight published, level %u\n", sweet_bl_level);
++	return true;
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
++	if (dictionary == NULL) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t goal;
++	uint32_t milliseconds = 0;
++	OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
++	OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
++	if (nits != NULL) {
++		goal = sweet_bl_level_for_nits((int32_t)nits->unsigned32BitValue());
++	} else if (brightness != NULL) {
++		int32_t requested = (int32_t)brightness->unsigned32BitValue();
++		goal = requested < 0 ? 0 :
++		    ((uint32_t)requested > SWEET_BL_MAX_LEVEL ? SWEET_BL_MAX_LEVEL : (uint32_t)requested);
++		OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
++		if (fade != NULL) {
++			uint64_t ms = ((uint64_t)fade->unsigned32BitValue() * 1000ULL) >> 16;
++			if (ms > 5000ULL) {
++				ms = 5000ULL;
++			}
++			milliseconds = (uint32_t)ms;
++		}
++	} else {
++		return kIOReturnSuccess;
++	}
++	uint64_t now = mach_absolute_time();
++	(void)sweet_bl_tick(now);
++	sweet_bl_from = sweet_bl_level;
++	sweet_bl_target = goal;
++	sweet_bl_start = now;
++	nanoseconds_to_absolutetime((uint64_t)milliseconds * 1000000ULL, &sweet_bl_period);
++	if (sweet_bl_period == 0) {
++		sweet_bl_level = goal;
++	}
++	publish(goal);
++	IOLog("SWEET BACKLIGHT: level %u -> %u, fade %u ms\n",
++	    sweet_bl_from, goal, milliseconds);
++	return kIOReturnSuccess;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,11 @@
+ void sweet_mdp_show(uint64_t phys, uint32_t stride);
+ void sweet_mdp_clean(const void *va, size_t len);
+ }
++extern "C" {
++/* iokit/Kernel/arm/SweetBacklight.cpp: backlight level (AppleARMBacklight) */
++uint32_t sweet_bl_tick(uint64_t now);
++uint32_t sweet_bl_gain(void);
++}
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -131,6 +136,7 @@
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	uint32_t      fBlLast;        /* last backlight level applied to the panel */
+ 	bool          fMDP;           /* the panel pipe shows a logical-size buffer */
+ 	IOBufferMemoryDescriptor *fComposite;   /* that buffer for cpu composed frames (fPhys, fPixels) */
+ 	SweetSurface *fShown;         /* client surface the pipe fetches, retained */
+@@ -242,6 +248,7 @@
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fBlLast = 0xffffffffu;
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -275,6 +282,11 @@
+ 		    fb->fConsolePaused ? 1 : 0, sweet_fb_notify_dropped, sweet_fb_notify_sent);
+ 	}
+ 	IOLockLock(fb->fLock);
++	uint32_t bl = sweet_bl_tick(now);
++	if (bl != fb->fBlLast) {
++		fb->fBlLast = bl;
++		fb->fDirty = true;
++	}
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -488,6 +500,19 @@
+ 		}
+ 		s->release();
+ 	}
++	/* Backlight gain (AppleARMBacklight): dim the pixels copied above. */
++	uint32_t gain = sweet_bl_gain();
++	if (gain < 256) {
++		for (uint32_t y = 0; y < fHeight; y++) {
++			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x++) {
++				uint32_t v = row[x];
++				uint32_t rb = (((v & 0x00ff00ffu) * gain) >> 8) & 0x00ff00ffu;
++				uint32_t g = ((((v >> 8) & 0x0000ffu) * gain) >> 8) & 0x0000ffu;
++				row[x] = (v & 0xff000000u) | rb | (g << 8);
++			}
++		}
++	}
+ 	if (fMDP) {
+ 		showComposite();
+ 	}
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AppleARMBacklight;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleARMBacklight;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
