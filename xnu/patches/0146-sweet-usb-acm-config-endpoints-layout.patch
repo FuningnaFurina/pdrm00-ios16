@@ -1,0 +1,22 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -698,8 +698,8 @@
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
+ /* CDC-ACM (serial) function: a COM port on Windows (usbser.sys); same endpoints */
+-static const uint8_t ud_cfg_desc_acm[76] = {
+-	9, 2, 76, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++static const uint8_t ud_cfg_desc_acm[90] = {
++	9, 2, 90, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
+ 	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* comm interface 0: CDC ACM */
+ 	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
+ 	5, 0x24, 0x01, 0x00, 0x01,                      /* call management */
+@@ -707,6 +707,8 @@
+ 	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
+ 	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes, 2^(9-1) uframes */
+ 	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 0: two bulk endpoints (usbser picks alt 0) */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ 	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 1: two bulk endpoints */
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
