@@ -1,0 +1,66 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -38,6 +38,11 @@
+ static bool keys_started;
+ static int keys_sleep_chan;
+ 
++#define KEYS_PROBE_PAGES 12
++static uint16_t keys_probe_apid[KEYS_PROBE_PAGES];
++static uint8_t keys_probe_ok[KEYS_PROBE_PAGES];
++static uint8_t keys_probe_rt[KEYS_PROBE_PAGES];
++
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -140,6 +145,15 @@
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
++		for (uint32_t p = 0; p < KEYS_PROBE_PAGES; ++p) {
++			uint8_t rt = 0;
++			if (keys_probe_ok[p] &&
++			    keys_read(keys_probe_apid[p], 0x10u, &rt) && rt != keys_probe_rt[p]) {
++				keys_probe_rt[p] = rt;
++				printf("SWEET KEYS: probe page=%#x apid=%u rt=%#x\n",
++				    0xc0u + p, keys_probe_apid[p], rt);
++			}
++		}
+ 		keys_wait();
+ 	}
+ }
+@@ -211,6 +225,35 @@
+ 	if (!pok && !gok) {
+ 		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+ 	}
++	for (int i = 0; i < 512; ++i) {
++		uint32_t map = keys_rd(keys_core, 0x900u + 4u * (uint32_t)i);
++		uint32_t ppid = (map >> 8) & 0xfffu;
++		if (ppid >= 0xc0u && ppid <= 0xcbu) {
++			uint32_t owner = keys_rd(keys_cnfg, 0x700u + 4u * (uint32_t)i) & 7u;
++			printf("SWEET KEYS: apidmap i=%d map=%#x ppid=%#x owner=%u\n",
++			    i, map, ppid, owner);
++		}
++	}
++	for (uint32_t p = 0; p < KEYS_PROBE_PAGES; ++p) {
++		uint16_t apid = keys_find_apid((uint16_t)(0xc0u + p), count);
++		uint8_t sub = 0, st = 0, rt = 0, mode = 0, en = 0;
++		keys_probe_apid[p] = apid;
++		keys_probe_ok[p] = 0;
++		if (apid == KEYS_NO_APID) {
++			printf("SWEET KEYS: page %#x no apid\n", 0xc0u + p);
++			continue;
++		}
++		bool ok_sub = keys_read(apid, 0x05u, &sub);
++		bool ok_st = keys_read(apid, 0x08u, &st);
++		bool ok_rt = keys_read(apid, 0x10u, &rt);
++		bool ok_mode = keys_read(apid, 0x40u, &mode);
++		bool ok_en = keys_read(apid, 0x46u, &en);
++		keys_probe_ok[p] = ok_rt ? 1 : 0;
++		keys_probe_rt[p] = rt;
++		printf("SWEET KEYS: page %#x apid=%d sub=%#x/%d st=%#x/%d rt=%#x/%d mode=%#x/%d en=%#x/%d\n",
++		    0xc0u + p, apid, sub, ok_sub, st, ok_st, rt, ok_rt, mode, ok_mode, en, ok_en);
++	}
++	printf("SWEET KEYS: probe polling start\n");
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
