@@ -10,8 +10,8 @@
 + * s6sy761; touch type in bytes 6/7.
   * Status events (eid 1): type in bits 2-5, status id in byte 1.
   */
- static void
-@@ -671,8 +673,8 @@
+ static unsigned sects_raw_dump;
+@@ -678,8 +680,8 @@
  			return; /* palms, hover and side touches are not fingers */
  		}
  		unsigned id = tid - 1u;
