@@ -1,0 +1,49 @@
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -26,6 +26,11 @@
+ #define SWEET_BL_MIN_NITS       2u
+ #define SWEET_BL_MID_NITS       140u
+ #define SWEET_BL_MAX_NITS       500u
++/* Backlight currents for the calibration dict, 16.16 fixed mA. */
++#define SWEET_BL_MAX_CURRENT_MA       500u
++#define SWEET_BL_MID_CURRENT_MA       140u
++#define SWEET_BL_MIN_CURRENT_MA       10u
++#define SWEET_BL_HW_MAX_CURRENT_MA    1000u
+ 
+ static uint32_t sweet_bl_level = SWEET_BL_MAX_LEVEL;
+ static uint32_t sweet_bl_from = SWEET_BL_MAX_LEVEL;
+@@ -148,7 +153,7 @@
+ 		setProperty("LmidProduct", lmid);
+ 		lmid->release();
+ 	}
+-	OSDictionary *calibration = OSDictionary::withCapacity(6);
++	OSDictionary *calibration = OSDictionary::withCapacity(10);
+ 	if (calibration == NULL) {
+ 		return;
+ 	}
+@@ -167,6 +172,25 @@
+ 		OSNumber *number = OSNumber::withNumber((uint64_t)fields[i].nits << 16, 32);
+ 		if (number != NULL) {
+ 			calibration->setObject(fields[i].key, number);
++			number->release();
++		}
++	}
++	/* CoreBrightness _DisplayCreateWithID reads these with
++	 * CFNumberGetValue(kCFNumberFloatType) and divides by 65536.0f; a
++	 * missing key makes it call CFNumberGetValue(NULL) and crash. */
++	const struct {
++		const char *key;
++		uint32_t milliamps;
++	} currents[] = {
++		{ "current-for-max-backlight", SWEET_BL_MAX_CURRENT_MA },
++		{ "current-for-mid-backlight", SWEET_BL_MID_CURRENT_MA },
++		{ "current-for-min-backlight", SWEET_BL_MIN_CURRENT_MA },
++		{ "hardware-max-current-limit", SWEET_BL_HW_MAX_CURRENT_MA },
++	};
++	for (unsigned i = 0; i < sizeof(currents) / sizeof(currents[0]); i++) {
++		OSNumber *number = OSNumber::withNumber((uint64_t)currents[i].milliamps << 16, 32);
++		if (number != NULL) {
++			calibration->setObject(currents[i].key, number);
+ 			number->release();
+ 		}
+ 	}
