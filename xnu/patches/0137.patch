@@ -1,0 +1,24 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -657,7 +657,9 @@
+ 
+ /*
+  * One 8-byte event. Coordinate events (eid 0): tid 1..10, action in the
+- * top two bits, 12-bit x/y split over bytes 1-3, touch type in bytes 6/7.
++ * top two bits; x = bytes 1-2 low 6 bits (13 bit), y = bytes 3-4 low 6
++ * bits (14 bit) -- the s6sy792 packs coordinates differently from the
++ * s6sy761; touch type in bytes 6/7.
+  * Status events (eid 1): type in bits 2-5, status id in byte 1.
+  */
+ static unsigned sects_raw_dump;
+@@ -678,8 +680,8 @@
+ 			return; /* palms, hover and side touches are not fingers */
+ 		}
+ 		unsigned id = tid - 1u;
+-		unsigned px = ((unsigned)e[1] << 4) | (e[3] >> 4);
+-		unsigned py = ((unsigned)e[2] << 4) | (e[3] & 0xfu);
++		unsigned px = ((unsigned)e[1] | ((unsigned)(e[2] & 0x3fu) << 8));
++		unsigned py = ((unsigned)e[3] | ((unsigned)(e[4] & 0x3fu) << 8));
+ 		if (action == SECTS_ACTION_RELEASE) {
+ 			*mask &= ~(1u << id);
+ 		} else if ((action == SECTS_ACTION_PRESS || action == SECTS_ACTION_MOVE) &&
