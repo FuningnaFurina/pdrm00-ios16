@@ -10,6 +10,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/sweet_adsp.c b/bsd/dev/sweet_adsp.c
+new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_adsp.c
 @@ -0,0 +1,317 @@
