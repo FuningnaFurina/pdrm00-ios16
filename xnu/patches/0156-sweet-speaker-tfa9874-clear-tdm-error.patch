@@ -1,0 +1,120 @@
+--- a/bsd/dev/sweet_speaker.c
++++ b/bsd/dev/sweet_speaker.c
+@@ -50,6 +50,9 @@
+ #define TFA_TDM3_SPKE   (1u << 0)
+ #define TFA_TDM3_DCE    (1u << 1)
+ #define TFA_TDM6_SPKS_MASK 0x000fu
++/* the NXP interrupt block: status 0x40, clear 0x44 (write 1s), enable 0x48, polarity 0x4c */
++#define TFA_REG_IST     0x40u
++#define TFA_REG_ICL     0x44u
+ /* Our TDM (sweet_sound.c): TERT TDM port 0x9020, group 0x9120, 8 slots x 32 bits, 48 kHz,
+  * bit clock 12.288 MHz = 256 BCK per frame, 24 sample bits MSB first, data delay 1.
+  * TDMNBCK = BCK per frame / 16 - 2 = 14 (lmi: 2 for 64 BCK, 0 for 32 BCK);
+@@ -353,6 +356,18 @@
+ 	return spk_write16(addr, reg, (uint16_t)((v & (uint16_t)~mask) | (val & mask)));
+ }
+ 
++/*
++ * STATUS_FLAGS (0x10 bit 6 TDMERR, 0x11 bit 8 TDMLUTER) are latched alarms: the 0154 scan read
++ * them without clearing and always saw the error that was already set at init (TDME is on
++ * out of reset, before any TDM clock).  ICL (0x44) takes 1s to clear: TFA9874_BF_ICLTDMER =
++ * 0x4460 (reg 0x44 bit 6).  Clear all the latched flags, then let the chip look again.
++ */
++static void
++spk_clear_alarms(uint8_t addr)
++{
++	(void)spk_write16(addr, TFA_REG_ICL, 0xffffu);
++}
++
+ static bool
+ spk_init_amp(uint8_t addr, uint8_t slot)
+ {
+@@ -424,6 +439,7 @@
+ spk_tdm_setup(uint8_t addr)
+ {
+ 	uint16_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v6 = 0, s0 = 0;
++	uint16_t st10 = 0, st11 = 0, ist = 0;
+ 	unsigned errs = 0;
+ 
+ 	if (spk_update16(addr, TFA_TDM_CFG0, TFA_TDM0_NBCK_MASK | TFA_TDM0_CLINV,
+@@ -437,14 +453,19 @@
+ 	if (spk_update16(addr, TFA_TDM_CFG2, 0x007cu, (uint16_t)(SPK_TDM_SSIZE << 2))) {
+ 		errs++;
+ 	}
++	spk_clear_alarms(addr);
++	delay(2000);
++	(void)spk_read16(addr, 0x10u, &st10);
++	(void)spk_read16(addr, 0x11u, &st11);
++	(void)spk_read16(addr, TFA_REG_IST, &ist);
+ 	(void)spk_read16(addr, TFA_TDM_CFG0, &v0);
+ 	(void)spk_read16(addr, TFA_TDM_CFG1, &v1);
+ 	(void)spk_read16(addr, TFA_TDM_CFG2, &v2);
+ 	(void)spk_read16(addr, TFA_TDM_CFG3, &v3);
+ 	(void)spk_read16(addr, TFA_TDM_CFG6, &v6);
+ 	(void)spk_read16(addr, TFA_SYS_CTRL0, &s0);
+-	printf("SWEET SPEAKER: TFA %#x: TDM %s: tdm0=%#06x tdm1=%#06x tdm2=%#06x tdm3=%#06x tdm6=%#06x sys0=%#06x\n",
+-	    addr, errs ? "SET FAILED" : "set", v0, v1, v2, v3, v6, s0);
++	printf("SWEET SPEAKER: TFA %#x: TDM %s: tdm0=%#06x tdm1=%#06x tdm2=%#06x tdm3=%#06x tdm6=%#06x sys0=%#06x int10=%#06x int11=%#06x ist=%#06x\n",
++	    addr, errs ? "SET FAILED" : "set", v0, v1, v2, v3, v6, s0, st10, st11, ist);
+ 	return errs == 0;
+ }
+ 
+@@ -455,7 +476,7 @@
+ 	static const uint16_t slotsv[] = { 7, 1 };
+ 	unsigned i, j, k, l, m, clean = 0, total = 0;
+ 	const unsigned n = (unsigned)(sizeof(nbckv) / sizeof(nbckv[0]));
+-	uint16_t t0 = 0, st10 = 0, st11 = 0, c0, c1;
++	uint16_t t0 = 0, st10 = 0, st11 = 0, ist = 0, c0, c1;
+ 
+ 	printf("SWEET SPEAKER: TFA %#x: scanning the TDM settings for one without a TDM error\n", addr);
+ 	for (i = 0; i < n; i++) {
+@@ -468,15 +489,17 @@
+ 						(void)spk_update16(addr, TFA_TDM_CFG0, 0xf850u, (uint16_t)(c0 & ~TFA_TDM0_TDME));
+ 						(void)spk_update16(addr, TFA_TDM_CFG1, 0x7fffu, c1);
+ 						(void)spk_update16(addr, TFA_TDM_CFG0, 0xf850u, (uint16_t)(c0 | TFA_TDM0_TDME));
+-						delay(3000);
++						spk_clear_alarms(addr);
++						delay(4000);
+ 						(void)spk_read16(addr, TFA_TDM_CFG0, &t0);
+ 						(void)spk_read16(addr, 0x10, &st10);
+ 						(void)spk_read16(addr, 0x11, &st11);
++						(void)spk_read16(addr, TFA_REG_IST, &ist);
+ 						total++;
+ 						if (!((st10 >> 6) & 1u) && !((st11 >> 8) & 1u)) {
+ 							clean++;
+-							printf("SWEET SPEAKER: scan clean: nbck=%u slots=%u del=%u fspol=%u clinv=%u tdm0=%#06x tdm1=%#06x int10=%#06x int11=%#06x\n",
+-							    nbckv[i], slotsv[j], k, l, m, t0, c1, st10, st11);
++							printf("SWEET SPEAKER: scan clean: nbck=%u slots=%u del=%u fspol=%u clinv=%u tdm0=%#06x tdm1=%#06x int10=%#06x int11=%#06x ist=%#06x\n",
++							    nbckv[i], slotsv[j], k, l, m, t0, c1, st10, st11, ist);
+ 						}
+ 					}
+ 				}
+@@ -576,7 +599,7 @@
+ 
+ 	for (i = 0; i < 2; i++) {
+ 		uint8_t a = spk_amps[i].addr;
+-		uint16_t s0 = 0, t0 = 0, st10 = 0, st11 = 0;
++		uint16_t s0 = 0, t0 = 0, st10 = 0, st11 = 0, ist = 0;
+ 
+ 		if (!spk_ready[i]) {
+ 			continue;
+@@ -601,14 +624,17 @@
+ 			continue;
+ 		}
+ 		delay(2000);
++		spk_clear_alarms(a);
++		delay(3000);
++		(void)spk_read16(a, TFA_REG_IST, &ist);
+ 		(void)spk_read16(a, TFA_SYS_CTRL0, &s0);
+ 		(void)spk_read16(a, TFA_TDM_CFG0, &t0);
+ 		(void)spk_read16(a, 0x10, &st10);
+ 		(void)spk_read16(a, 0x11, &st11);
+ 		spk_running[i] = true;
+ 		on++;
+-		printf("SWEET SPEAKER: TFA %#x: on (TDM slot %u); sys0=%#06x tdm0=%#06x int10=%#06x int11=%#06x TDM-err=%d lut-err=%d tdmstat=%u\n",
+-		    a, spk_amps[i].slot, s0, t0, st10, st11, (int)((st10 >> 6) & 1u), (int)((st11 >> 8) & 1u), (unsigned)((st11 >> 9) & 7u));
++		printf("SWEET SPEAKER: TFA %#x: on (TDM slot %u); sys0=%#06x tdm0=%#06x int10=%#06x int11=%#06x ist=%#06x TDM-err=%d lut-err=%d tdmstat=%u\n",
++		    a, spk_amps[i].slot, s0, t0, st10, st11, ist, (int)((st10 >> 6) & 1u), (int)((st11 >> 8) & 1u), (unsigned)((st11 >> 9) & 7u));
+ 	}
+ 	return on == 2;
+ }
