@@ -1,0 +1,26 @@
+name: hal
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'hal/**'
+      - '.github/workflows/hal.yml'
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HakiosAudio.driver
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -bundle \
+            -framework CoreFoundation -I hal -o out/HakiosAudio.driver/HakiosAudio hal/audio_plugin.c
+          cp hal/audio_plugin.plist out/HakiosAudio.driver/Info.plist
+          file out/HakiosAudio.driver/HakiosAudio
+          otool -L out/HakiosAudio.driver/HakiosAudio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hakios-audio
+          path: out/HakiosAudio.driver
