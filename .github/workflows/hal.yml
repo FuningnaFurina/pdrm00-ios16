@@ -15,6 +15,7 @@ jobs:
           set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK=$SDK"
+          mkdir -p out/HakiosAudio.driver
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -bundle \
             -framework CoreFoundation -I hal -o out/HakiosAudio.driver/HakiosAudio hal/audio_plugin.c
           cp hal/audio_plugin.plist out/HakiosAudio.driver/Info.plist
