@@ -1,0 +1,39 @@
+--- a/bsd/dev/sweet_sound.c
++++ b/bsd/dev/sweet_sound.c
+@@ -108,6 +108,7 @@
+ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
+ 
+ static uint32_t level, seconds = 3, below = 160, pause_ms = 1000, gain = SWEET_GUARD_MAX_GAIN;
++static uint32_t tdm_sync = 1;   /* the port's sync mode: 1 long sync (the tree's sync-mode), 0 short sync bit, 2 short sync slot */
+ #define BELOW_MOST              (8 * 102)       /* the most `below' (and below + iOS's volume) means: muted (sweet_speaker_volume()) */
+ static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
+ static char last_write[96] = "nothing written";
+@@ -455,7 +456,8 @@
+ 	};
+ 	struct afe_group_enable enable = { GROUP, 1 };
+ 	struct afe_tdm tdm = {
+-		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = 0, .sync_source = 1,
++		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = (uint16_t)tdm_sync,
++		.sync_source = 1,
+ 		.slots = SLOTS, .data_out = 0, .invert_sync = 1, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 3,
+ 	};
+ 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
+@@ -474,7 +476,9 @@
+ 	if (!group_on) {
+ 		return false;
+ 	}
+-	if (!afe_port_param("the port 0x9020: 2 channels of 32 bits at 48 kHz in slots 0 and 1 of 8, sync 0 1, inverted, delay 1",
++	say("sweet sound: the TDM sync mode %u (1 long sync, 0 short sync bit, 2 short sync slot); the tree names 1\n",
++	    tdm_sync);
++	if (!afe_port_param("the port 0x9020: 2 channels of 32 bits at 48 kHz in slots 0 and 1 of 8, inverted, delay 1",
+ 	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+ 	    !afe_port_param("the port's slots: channels at bytes 0 and 4", AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+ 	    &mapping, sizeof(mapping))) {
+@@ -1517,6 +1521,7 @@
+ 	PE_parse_boot_argn("sweet_sound_pause", &pause_ms, sizeof(pause_ms));
+ 	PE_parse_boot_argn("sweet_sound_guard_as", &guard_as, sizeof(guard_as));
+ 	PE_parse_boot_argn("sweet_sound_gain", &gain, sizeof(gain));
++	PE_parse_boot_argn("sweet_tdm_sync", &tdm_sync, sizeof(tdm_sync));
+ 	if (gain > SWEET_GUARD_MAX_GAIN) {
+ 		gain = SWEET_GUARD_MAX_GAIN;
+ 	}
