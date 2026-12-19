@@ -1,0 +1,176 @@
+--- a/bsd/dev/sweet_speaker.c
++++ b/bsd/dev/sweet_speaker.c
+@@ -3,11 +3,12 @@
+  * (port 0x9020, group 0x9120), as the machine driver "oplus,audio-drv" names them
+  * (tfa98xx.2-0035 / tfa98xx.2-0034).
+  *
+- * Stage 1 (this file): the amplifiers are only probed, read-only, over a bit-banged I2C bus on
++ * Stage 2 (this file): the amplifiers are probed and initialised over a bit-banged I2C bus on
+  * Qup15 SE15 (GPIO44 SDA, GPIO45 SCL, SOUTH tile 0xf500000), the same way sweet_touch.c talks to
+- * the touch IC. The revision register (0x03) is read at both addresses and printed
+- * ("SWEET SPEAKER: TFA 0x34 rev=0x0a74"); nothing is written to either chip and the amplifiers
+- * stay off until the driver itself is written.
++ * the touch IC. When the revision register (0x03) answers, the NXP tfa98xx settings for TFA9874
++ * (rev 0x0a74 / 0x0b74 / 0x0c74) are unlocked and written and the registers are read back and
++ * printed. TDM and the amplifier enable (SYS_CONTROL0.AMPE) are not touched yet: the amplifiers
++ * stay off.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -213,6 +214,130 @@
+ 		*val = (uint16_t)(((uint16_t)hi << 8) | lo);
+ 	}
+ 	return err;
++}
++
++/* TFA98xx register write: START, addr W, reg, 2 bytes (MSB first), STOP. */
++static int
++spk_write16(uint8_t addr, uint8_t reg, uint16_t val)
++{
++	int err;
++
++	spk_start();
++	err = spk_tx((uint8_t)(addr << 1));
++	if (!err) {
++		err = spk_tx(reg);
++	}
++	if (!err) {
++		err = spk_tx((uint8_t)(val >> 8));
++	}
++	if (!err) {
++		err = spk_tx((uint8_t)(val & 0xffu));
++	}
++	spk_stop();
++	return err;
++}
++
++struct spk_regval {
++	uint8_t reg;
++	uint16_t val;
++};
++
++/* NXP tfa98xx tfa_init.c, tfa9874_specific(): the generated register settings per revision. */
++static const struct spk_regval spk_init_a74[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0007 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0594 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++static const struct spk_regval spk_init_b74[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0047 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0595 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++static const struct spk_regval spk_init_c74[] = {
++	{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 },
++	{ 0x61, 0x0110 }, { 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 },
++	{ 0x74, 0x5098 }, { 0x75, 0x8d28 }, { 0x80, 0x0000 }, { 0x83, 0x0799 },
++	{ 0x84, 0x0081 },
++};
++
++/* NXP tfa98xx: unlock key1 (0x0F=0x5A6B), xor the 0xFB read with 0x005A into 0xA0, then key2
++ * (0x0F=0x5A6B, MTPKEY2 0xA1=0x5A, 0x0F=0). Returns the first error (0 = ok). */
++static unsigned
++spk_unlock(uint8_t addr)
++{
++	uint16_t v = 0;
++	int err;
++
++	err = spk_write16(addr, 0x0F, 0x5A6B);
++	if (!err) {
++		err = spk_read16(addr, 0xFB, &v);
++	}
++	if (!err) {
++		err = spk_write16(addr, 0xA0, (uint16_t)(v ^ 0x005Au));
++	}
++	if (!err) {
++		err = spk_write16(addr, 0x0F, 0x5A6B);
++	}
++	if (!err) {
++		err = spk_write16(addr, 0xA1, 0x005A);
++	}
++	(void)spk_write16(addr, 0x0F, 0x0000);
++	return (unsigned)err;
++}
++
++static void
++spk_init_amp(uint8_t addr)
++{
++	const struct spk_regval *seq = 0;
++	unsigned n = 0, i, errs = 0, uerr;
++	uint16_t rev = 0, rv = 0, s0 = 0, s1 = 0;
++	int err;
++
++	err = spk_read16(addr, 0x03, &rev);
++	if (err) {
++		printf("SWEET SPEAKER: TFA %#x: no answer (err=%d)\n", addr, err);
++		return;
++	}
++	printf("SWEET SPEAKER: TFA %#x: rev=%#06x\n", addr, rev);
++	switch (rev) {
++	case 0x0a74:
++		seq = spk_init_a74;
++		n = (unsigned)(sizeof(spk_init_a74) / sizeof(spk_init_a74[0]));
++		break;
++	case 0x0b74:
++		seq = spk_init_b74;
++		n = (unsigned)(sizeof(spk_init_b74) / sizeof(spk_init_b74[0]));
++		break;
++	case 0x0c74:
++		seq = spk_init_c74;
++		n = (unsigned)(sizeof(spk_init_c74) / sizeof(spk_init_c74[0]));
++		break;
++	default:
++		printf("SWEET SPEAKER: TFA %#x: no settings table for rev %#06x; left untouched\n", addr, rev);
++		return;
++	}
++	uerr = spk_unlock(addr);
++	if (uerr) {
++		printf("SWEET SPEAKER: TFA %#x: unlock failed (err=%u)\n", addr, uerr);
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		if (spk_write16(addr, seq[i].reg, seq[i].val)) {
++			errs++;
++		}
++	}
++	(void)spk_read16(addr, 0x00, &s0);
++	(void)spk_read16(addr, 0x10, &s1);
++	(void)spk_read16(addr, 0x03, &rv);
++	if (errs) {
++		printf("SWEET SPEAKER: TFA %#x: init %u writes, %u FAILED; sys0=%#06x status0=%#06x rev=%#06x\n",
++		    addr, n, errs, s0, s1, rv);
++	} else {
++		printf("SWEET SPEAKER: TFA %#x: init %u writes ok; sys0=%#06x status0=%#06x rev=%#06x\n",
++		    addr, n, s0, s1, rv);
++	}
+ }
+ 
+ static void
+@@ -256,13 +381,15 @@
+ 		printf("SWEET SPEAKER: TFA 0x%02x rev (GPIO%u SDA / GPIO%u SCL): err=%d rev=%#06x\n",
+ 		    TFA_ADDR_2, spk_sda, spk_scl, e2, e2 ? 0 : rev);
+ 	}
++	spk_init_amp(TFA_ADDR_1);
++	spk_init_amp(TFA_ADDR_2);
+ 	spk_wr(spk_io_off(SPK_SDA_PIN), io0 | 1u);
+ 	spk_wr(spk_io_off(SPK_SCL_PIN), io1 | 1u);
+ 	spk_wr(spk_cfg_off(SPK_SDA_PIN), cfg0);
+ 	spk_wr(spk_cfg_off(SPK_SCL_PIN), cfg1);
+ 	spk_wr(spk_io_off(SPK_SDA_PIN), io0);
+ 	spk_wr(spk_io_off(SPK_SCL_PIN), io1);
+-	printf("SWEET SPEAKER: pins restored; the amplifiers are not driven yet\n");
++	printf("SWEET SPEAKER: pins restored; the amplifiers were initialised, still off\n");
+ }
+ 
+ bool
+@@ -274,7 +401,7 @@
+ 		spk_probed = true;
+ 		spk_probe();
+ 	}
+-	printf("SWEET SPEAKER: the TFA9874 driver is only a probe so far; the amplifiers stay off\n");
++	printf("SWEET SPEAKER: TFA9874 initialised (no TDM, not enabled); the amplifiers stay off\n");
+ 	return false;
+ }
+ 
