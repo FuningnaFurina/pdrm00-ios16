@@ -1,0 +1,286 @@
+--- a/bsd/dev/sweet_speaker.c
++++ b/bsd/dev/sweet_speaker.c
+@@ -3,21 +3,278 @@
+  * (port 0x9020, group 0x9120), as the machine driver "oplus,audio-drv" names them
+  * (tfa98xx.2-0035 / tfa98xx.2-0034).
+  *
+- * NOT WRITTEN YET: only the interface sweet_sound.c calls, so the sound path can be brought up
+- * to the test tone (sweet_sound=2) and the amplifiers are the next step (sweet_sound=3).
++ * Stage 1 (this file): the amplifiers are only probed, read-only, over a bit-banged I2C bus on
++ * Qup15 SE15 (GPIO44 SDA, GPIO45 SCL, SOUTH tile 0xf500000), the same way sweet_touch.c talks to
++ * the touch IC. The revision register (0x03) is read at both addresses and printed
++ * ("SWEET SPEAKER: TFA 0x34 rev=0x0a74"); nothing is written to either chip and the amplifiers
++ * stay off until the driver itself is written.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-#include <stdbool.h>
+-#include <stdint.h>
++#include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
+ #include <sys/hakios.audio.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define SPK_TILE_PA   0x0f500000ull
++#define SPK_TILE_SIZE 0x100000u
++#define SPK_SDA_PIN   44u
++#define SPK_SCL_PIN   45u
++#define TFA_ADDR_1    0x34u
++#define TFA_ADDR_2    0x35u
++#define TFA_REG_REV   0x03u
++
++static vm_offset_t spk_gpio;
++static bool spk_probed;
++static unsigned spk_sda = SPK_SDA_PIN, spk_scl = SPK_SCL_PIN;
++
++static vm_offset_t
++spk_cfg_off(unsigned pin)
++{
++	return (vm_offset_t)pin * 0x1000u;
++}
++
++static vm_offset_t
++spk_io_off(unsigned pin)
++{
++	return (vm_offset_t)pin * 0x1000u + 4u;
++}
++
++static uint32_t
++spk_rd(vm_offset_t off)
++{
++	return *(volatile uint32_t *)(spk_gpio + off);
++}
++
++static void
++spk_wr(vm_offset_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(spk_gpio + off) = v;
++}
++
++/* Same TLMM pin recipe as sweet_touch.c's bit-bang bus: pull[1:0], func[5:2]=gpio,
++ * drive[8:6], out[9]; a line is either released to the pull-up or driven low. */
++static void
++spk_cfg(unsigned pin, uint32_t pull, uint32_t ma, bool out)
++{
++	uint32_t f = ma ? ((ma / 2u - 1u) << 6) : 0u;
++
++	spk_wr(spk_cfg_off(pin), (pull & 3u) | f | (out ? (1u << 9) : 0u));
++}
++
++static bool
++spk_level(unsigned pin)
++{
++	return (spk_rd(spk_io_off(pin)) & 1u) != 0;
++}
++
++static void
++spk_line(unsigned pin, bool high)
++{
++	if (high) {
++		spk_cfg(pin, 3u, 2u, false);
++	} else {
++		spk_wr(spk_io_off(pin), 0u);
++		spk_cfg(pin, 3u, 2u, true);
++	}
++}
++
++static void
++spk_delay(void)
++{
++	delay(4);
++}
++
++static int
++spk_scl_high(void)
++{
++	spk_line(spk_scl, true);
++	for (unsigned i = 0; i < 25000; i++) {
++		if (spk_level(spk_scl)) {
++			return 0;
++		}
++		delay(1);
++	}
++	printf("SWEET SPEAKER: scl high timeout\n");
++	return ETIMEDOUT;
++}
++
++static void
++spk_start(void)
++{
++	spk_line(spk_sda, true);
++	(void)spk_scl_high();
++	spk_delay();
++	spk_line(spk_sda, false);
++	spk_delay();
++	spk_line(spk_scl, false);
++	spk_delay();
++}
++
++static void
++spk_stop(void)
++{
++	spk_line(spk_sda, false);
++	spk_delay();
++	(void)spk_scl_high();
++	spk_delay();
++	spk_line(spk_sda, true);
++	spk_delay();
++}
++
++static int
++spk_tx(uint8_t byte)
++{
++	for (int i = 7; i >= 0; i--) {
++		spk_line(spk_sda, ((byte >> i) & 1u) != 0);
++		spk_delay();
++		if (spk_scl_high() != 0) {
++			return ETIMEDOUT;
++		}
++		spk_delay();
++		spk_line(spk_scl, false);
++		spk_delay();
++	}
++	spk_line(spk_sda, true);
++	spk_delay();
++	if (spk_scl_high() != 0) {
++		spk_line(spk_scl, false);
++		return ETIMEDOUT;
++	}
++	spk_delay();
++	int nack = spk_level(spk_sda) ? 1 : 0;
++
++	spk_line(spk_scl, false);
++	spk_delay();
++	return nack ? ENXIO : 0;
++}
++
++static uint8_t
++spk_rx(bool ack)
++{
++	uint8_t v = 0;
++
++	spk_line(spk_sda, true);
++	for (int i = 7; i >= 0; i--) {
++		spk_delay();
++		(void)spk_scl_high();
++		spk_delay();
++		v = (uint8_t)((v << 1) | (spk_level(spk_sda) ? 1u : 0u));
++		spk_line(spk_scl, false);
++	}
++	spk_line(spk_sda, !ack);
++	spk_delay();
++	(void)spk_scl_high();
++	spk_delay();
++	spk_line(spk_scl, false);
++	spk_line(spk_sda, true);
++	spk_delay();
++	return v;
++}
++
++static void
++spk_recover(void)
++{
++	spk_line(spk_sda, true);
++	for (int i = 0; i < 9; i++) {
++		spk_line(spk_scl, false);
++		spk_delay();
++		spk_line(spk_scl, true);
++		spk_delay();
++	}
++	spk_stop();
++}
++
++/* TFA98xx register read: START, addr W, reg, repeated START, addr R, 2 bytes (MSB first), STOP. */
++static int
++spk_read16(uint8_t addr, uint8_t reg, uint16_t *val)
++{
++	int err;
++	uint8_t hi = 0, lo = 0;
++
++	spk_start();
++	err = spk_tx((uint8_t)(addr << 1));
++	if (!err) {
++		err = spk_tx(reg);
++	}
++	if (!err) {
++		spk_start();
++		err = spk_tx((uint8_t)((addr << 1) | 1u));
++	}
++	if (!err) {
++		hi = spk_rx(true);
++		lo = spk_rx(false);
++	}
++	spk_stop();
++	if (!err) {
++		*val = (uint16_t)(((uint16_t)hi << 8) | lo);
++	}
++	return err;
++}
++
++static void
++spk_probe(void)
++{
++	uint16_t rev = 0;
++	int e1, e2;
++	uint32_t cfg0, cfg1, io0, io1;
++
++	printf("SWEET SPEAKER: TFA9874 probe (bit-bang i2c, SOUTH tile %#llx, GPIO%u SDA / GPIO%u SCL)\n",
++	    (unsigned long long)SPK_TILE_PA, spk_sda, spk_scl);
++	spk_gpio = ml_io_map((vm_offset_t)SPK_TILE_PA, SPK_TILE_SIZE);
++	if (!spk_gpio) {
++		printf("SWEET SPEAKER: TLMM map failed\n");
++		return;
++	}
++	cfg0 = spk_rd(spk_cfg_off(SPK_SDA_PIN));
++	cfg1 = spk_rd(spk_cfg_off(SPK_SCL_PIN));
++	io0 = spk_rd(spk_io_off(SPK_SDA_PIN));
++	io1 = spk_rd(spk_io_off(SPK_SCL_PIN));
++	printf("SWEET SPEAKER: before: cfg 44=%#x 45=%#x io 44=%#x 45=%#x\n", cfg0, cfg1, io0, io1);
++	spk_recover();
++	e1 = spk_read16(TFA_ADDR_1, TFA_REG_REV, &rev);
++	printf("SWEET SPEAKER: TFA 0x%02x rev (GPIO%u SDA / GPIO%u SCL): err=%d rev=%#06x\n",
++	    TFA_ADDR_1, spk_sda, spk_scl, e1, e1 ? 0 : rev);
++	e2 = spk_read16(TFA_ADDR_2, TFA_REG_REV, &rev);
++	printf("SWEET SPEAKER: TFA 0x%02x rev (GPIO%u SDA / GPIO%u SCL): err=%d rev=%#06x\n",
++	    TFA_ADDR_2, spk_sda, spk_scl, e2, e2 ? 0 : rev);
++	if (e1 || e2) {
++		printf("SWEET SPEAKER: no answer with GPIO%u SDA / GPIO%u SCL; trying the pins the other way\n",
++		    SPK_SDA_PIN, SPK_SCL_PIN);
++		spk_line(SPK_SDA_PIN, true);
++		spk_line(SPK_SCL_PIN, true);
++		spk_sda = SPK_SCL_PIN;
++		spk_scl = SPK_SDA_PIN;
++		spk_recover();
++		e1 = spk_read16(TFA_ADDR_1, TFA_REG_REV, &rev);
++		printf("SWEET SPEAKER: TFA 0x%02x rev (GPIO%u SDA / GPIO%u SCL): err=%d rev=%#06x\n",
++		    TFA_ADDR_1, spk_sda, spk_scl, e1, e1 ? 0 : rev);
++		e2 = spk_read16(TFA_ADDR_2, TFA_REG_REV, &rev);
++		printf("SWEET SPEAKER: TFA 0x%02x rev (GPIO%u SDA / GPIO%u SCL): err=%d rev=%#06x\n",
++		    TFA_ADDR_2, spk_sda, spk_scl, e2, e2 ? 0 : rev);
++	}
++	spk_wr(spk_io_off(SPK_SDA_PIN), io0 | 1u);
++	spk_wr(spk_io_off(SPK_SCL_PIN), io1 | 1u);
++	spk_wr(spk_cfg_off(SPK_SDA_PIN), cfg0);
++	spk_wr(spk_cfg_off(SPK_SCL_PIN), cfg1);
++	spk_wr(spk_io_off(SPK_SDA_PIN), io0);
++	spk_wr(spk_io_off(SPK_SCL_PIN), io1);
++	printf("SWEET SPEAKER: pins restored; the amplifiers are not driven yet\n");
++}
+ 
+ bool
+ sweet_speaker_prepare(const uint8_t *config, uint64_t size)
+ {
+ 	(void)config;
+ 	(void)size;
+-	printf("SWEET SPEAKER: the TFA9874 driver is not written yet; the amplifiers stay off\n");
++	if (!spk_probed) {
++		spk_probed = true;
++		spk_probe();
++	}
++	printf("SWEET SPEAKER: the TFA9874 driver is only a probe so far; the amplifiers stay off\n");
+ 	return false;
+ }
+ 
