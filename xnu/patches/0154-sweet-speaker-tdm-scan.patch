@@ -1,0 +1,101 @@
+--- a/bsd/dev/sweet_speaker.c
++++ b/bsd/dev/sweet_speaker.c
+@@ -13,6 +13,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+ #include <sys/hakios.audio.h>
+@@ -336,6 +337,8 @@
+ static bool spk_ready[2];
+ static bool spk_running[2];
+ static bool spk_vol_said;
++static bool spk_scan_mode;
++static bool spk_scanned;
+ 
+ static int
+ spk_update16(uint8_t addr, uint8_t reg, uint16_t mask, uint16_t val)
+@@ -443,6 +446,45 @@
+ 	printf("SWEET SPEAKER: TFA %#x: TDM %s: tdm0=%#06x tdm1=%#06x tdm2=%#06x tdm3=%#06x tdm6=%#06x sys0=%#06x\n",
+ 	    addr, errs ? "SET FAILED" : "set", v0, v1, v2, v3, v6, s0);
+ 	return errs == 0;
++}
++
++static void
++spk_scan(uint8_t addr)
++{
++	static const uint16_t nbckv[] = { 14, 15, 13, 12, 10, 8, 6, 4, 2, 0 };
++	static const uint16_t slotsv[] = { 7, 1 };
++	unsigned i, j, k, l, m, clean = 0, total = 0;
++	const unsigned n = (unsigned)(sizeof(nbckv) / sizeof(nbckv[0]));
++	uint16_t t0 = 0, st10 = 0, st11 = 0, c0, c1;
++
++	printf("SWEET SPEAKER: TFA %#x: scanning the TDM settings for one without a TDM error\n", addr);
++	for (i = 0; i < n; i++) {
++		for (j = 0; j < 2; j++) {
++			for (k = 0; k < 2; k++) {
++				for (l = 0; l < 2; l++) {
++					for (m = 0; m < 2; m++) {
++						c0 = (uint16_t)((nbckv[i] << TFA_TDM0_NBCK_SHIFT) | (l << 11) | (m << 6));
++						c1 = (uint16_t)(slotsv[j] | (SPK_TDM_SLLN << 4) | (SPK_TDM_BRMG << 9) | (k << 14));
++						(void)spk_update16(addr, TFA_TDM_CFG0, 0xf850u, (uint16_t)(c0 & ~TFA_TDM0_TDME));
++						(void)spk_update16(addr, TFA_TDM_CFG1, 0x7fffu, c1);
++						(void)spk_update16(addr, TFA_TDM_CFG0, 0xf850u, (uint16_t)(c0 | TFA_TDM0_TDME));
++						delay(3000);
++						(void)spk_read16(addr, TFA_TDM_CFG0, &t0);
++						(void)spk_read16(addr, 0x10, &st10);
++						(void)spk_read16(addr, 0x11, &st11);
++						total++;
++						if (!((st10 >> 6) & 1u) && !((st11 >> 8) & 1u)) {
++							clean++;
++							printf("SWEET SPEAKER: scan clean: nbck=%u slots=%u del=%u fspol=%u clinv=%u tdm0=%#06x tdm1=%#06x int10=%#06x int11=%#06x\n",
++							    nbckv[i], slotsv[j], k, l, m, t0, c1, st10, st11);
++						}
++					}
++				}
++			}
++		}
++	}
++	printf("SWEET SPEAKER: scan done: %u of %u settings had no TDM error\n", clean, total);
++	(void)spk_tdm_setup(addr);
+ }
+ 
+ static void
+@@ -502,6 +544,13 @@
+ 
+ 	(void)config;
+ 	(void)size;
++	{
++		int scan = 0;
++
++		if (PE_parse_boot_argn("sweet_spk_scan", &scan, sizeof(scan))) {
++			spk_scan_mode = scan != 0;
++		}
++	}
+ 	if (!spk_probed) {
+ 		spk_probed = true;
+ 		spk_probe();
+@@ -540,6 +589,10 @@
+ 			continue;
+ 		}
+ 		delay(2000);
++		if (spk_scan_mode && !spk_scanned) {
++			spk_scanned = true;
++			spk_scan(a);
++		}
+ 		if (spk_update16(a, TFA_TDM_CFG0, TFA_TDM0_TDME, TFA_TDM0_TDME)) {
+ 			continue;
+ 		}
+@@ -554,8 +607,8 @@
+ 		(void)spk_read16(a, 0x11, &st11);
+ 		spk_running[i] = true;
+ 		on++;
+-		printf("SWEET SPEAKER: TFA %#x: on (TDM slot %u); sys0=%#06x tdm0=%#06x int10=%#06x int11=%#06x TDM-err=%d lut-err=%d\n",
+-		    a, spk_amps[i].slot, s0, t0, st10, st11, (int)((st10 >> 6) & 1u), (int)((st11 >> 7) & 1u));
++		printf("SWEET SPEAKER: TFA %#x: on (TDM slot %u); sys0=%#06x tdm0=%#06x int10=%#06x int11=%#06x TDM-err=%d lut-err=%d tdmstat=%u\n",
++		    a, spk_amps[i].slot, s0, t0, st10, st11, (int)((st10 >> 6) & 1u), (int)((st11 >> 8) & 1u), (unsigned)((st11 >> 9) & 7u));
+ 	}
+ 	return on == 2;
+ }
