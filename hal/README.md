@@ -22,3 +22,7 @@ Local changes to the upstream copy (2026-12-20):
   `com.apple.private.tcc.allow`? `kTCCServiceMicrophone`?), reads `/dev/hakios-mic` directly for a second,
   then every 10 s in a child tries `AVAudioSession` (PlayAndRecord, active) and `AVAudioRecorder` for 3 s,
   with meters and a WAV analysis. Everything to stdout and `/dev/console`.
+- `rectest_ent`: the same program ad-hoc signed by the workflow (`codesign --force --sign -
+  --entitlements hal/rectest.entitlements`) with `com.apple.private.tcc.allow = [kTCCServiceMicrophone]`
+  and `platform-application`; `rectest` starts a copy of it (logs prefixed `rectest ent`) when present,
+  to see whether an entitled binary is granted the microphone by TCC where VoiceMemos is not.

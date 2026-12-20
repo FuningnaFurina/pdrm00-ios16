@@ -46,6 +46,7 @@
 static int console_fd = -1;
 static struct timespec started;
 static const char *avfaudio_path;
+static const char *prog_tag = "";
 
 static double
 since(const struct timespec *from)
@@ -72,7 +73,7 @@ rlog(const char *format, ...)
 	if (n > (int)sizeof(body) - 1) {
 		n = (int)sizeof(body) - 1;
 	}
-	n = snprintf(line, sizeof(line), "rectest [%7.2f s]: %.*s\n", since(&started), n, body);
+	n = snprintf(line, sizeof(line), "rectest%s [%7.2f s]: %.*s\n", prog_tag, since(&started), n, body);
 	if (n <= 0) {
 		return;
 	}
@@ -605,10 +606,24 @@ main(int argc, char **argv)
 	int attempts = argc > 1 ? atoi(argv[1]) : 90;
 	int i;
 
+	if (strstr(argv[0], "rectest_ent") != NULL) {
+		prog_tag = " ent";
+	}
 	(void)signal(SIGPIPE, SIG_IGN);
 	console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	rlog("start (pid %d, uid %u, gid %u, up to %d attempts)", getpid(), (unsigned)getuid(), (unsigned)getgid(), attempts);
+	/* Also run the same probe signed with the microphone entitlement, if that copy is installed. */
+	if (prog_tag[0] == 0 && access("/usr/bin/rectest_ent", X_OK) == 0) {
+		pid_t ent = fork();
+
+		if (ent == 0) {
+			execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", (char *)NULL);
+			_exit(127);
+		}
+		rlog("also running /usr/bin/rectest_ent (pid %d): the same probe signed with com.apple.private.tcc.allow = kTCCServiceMicrophone",
+		    (int)ent);
+	}
 	for (i = 1; i <= attempts; i++) {
 		pid_t child;
 		int status = 0;
