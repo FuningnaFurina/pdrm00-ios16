@@ -5,9 +5,13 @@
  * /dev/console (the serial console and the kernel's ring; the same words as the kernel's "sweet mic:" lines).
  *
  *   1. looks at what the privacy daemon (tccd) keeps in /private/var/mobile/Library/TCC;
- *   2. opens /dev/hakios-mic itself and reads a second of PCM -- the kernel's microphone path, without
- *      iOS or the HAL plug-in in the way; both 1 and 2 are looked at again at every tenth attempt;
- *   3. every ten seconds, in a child process (so a crash there is reported and the loop goes on):
+ *   2. asks the kernel (csops CS_OPS_ENTITLEMENTS_BLOB) what a few running processes -- VoiceMemos,
+ *      SpringBoard, tccd, mediaserverd, backboardd, launchd and rectest itself -- carry as entitlements:
+ *      whether the XML blob comes back at all and whether it has com.apple.private.tcc.allow and
+ *      kTCCServiceMicrophone;
+ *   3. opens /dev/hakios-mic itself and reads a second of PCM -- the kernel's microphone path, without
+ *      iOS or the HAL plug-in in the way; 1, 2 and 3 are looked at again at every tenth attempt;
+ *   4. every ten seconds, in a child process (so a crash there is reported and the loop goes on):
  *        AVAudioSession: category, recordPermission, isInputAvailable, availableInputs, currentRoute,
  *        setCategory:PlayAndRecord, setActive:YES, then AVAudioRecorder for three seconds into /tmp/rectest.wav,
  *        its meters every half second, then the file read back (peak / RMS / each tenth of a second).
@@ -32,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -238,6 +243,134 @@ mic_probe_kernel(void)
 		    (unsigned long long)frames, reads, (unsigned long long)zeros, rms, 20.0 * log10(rms / 32768.0 + 1e-12),
 		    (unsigned long long)peak, first_ms);
 	}
+}
+
+/* ---- what the kernel tells userland about entitlements (csops) ------------------------------------------ */
+
+static int
+csops_call(int pid, unsigned int ops, void *buffer, size_t size)
+{
+	static int looked;
+	static void *cs, *raw;
+
+	if (!looked) {
+		looked = 1;
+		cs = dlsym(RTLD_DEFAULT, "csops");
+		if (cs == NULL) {
+			cs = dlsym(RTLD_DEFAULT, "__csops");
+		}
+		if (cs == NULL) {
+			raw = dlsym(RTLD_DEFAULT, "syscall");
+		}
+	}
+	if (cs != NULL) {
+		return ((int (*)(int, unsigned int, void *, size_t))cs)(pid, ops, buffer, size);
+	}
+	if (raw != NULL) {
+		/* arm64 syscall 169 is csops (bsd/kern/syscalls.master). */
+		return ((int (*)(int, int, int, void *, size_t))raw)(169, pid, (int)ops, buffer, size);
+	}
+	errno = ENOSYS;
+	return -1;
+}
+
+static void
+entitlements_of(const char *who, int pid)
+{
+	static unsigned char blob[32768];
+	static const char key[] = "<key>com.apple.private.tcc.allow</key>";
+	const char *xml, *allow, *mic;
+	uint32_t magic, length;
+	int r, e;
+	size_t n;
+
+	memset(blob, 0, sizeof(blob));
+	errno = 0;
+	/* 7 = CS_OPS_ENTITLEMENTS_BLOB: returns a CS_GenericBlob (magic, length big-endian, then the XML). */
+	r = csops_call(pid, 7, blob, sizeof(blob) - 1);
+	e = errno;
+	if (r != 0) {
+		rlog("ent: %s (pid %d): csops entitlements: ret %d errno %d (%s)", who, pid, r, e, strerror(e));
+		return;
+	}
+	magic = ((uint32_t)blob[0] << 24) | ((uint32_t)blob[1] << 16) | ((uint32_t)blob[2] << 8) | blob[3];
+	length = ((uint32_t)blob[4] << 24) | ((uint32_t)blob[5] << 16) | ((uint32_t)blob[6] << 8) | blob[7];
+	if (magic != 0xfade7171u) { /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
+		rlog("ent: %s (pid %d): csops entitlements: ret 0 but magic 0x%08x length %u (no XML blob seen by csops)",
+		    who, pid, magic, length);
+		return;
+	}
+	blob[sizeof(blob) - 1] = 0;
+	if (length < sizeof(blob)) {
+		blob[length] = 0;
+	}
+	xml = (const char *)(blob + 8);
+	allow = strstr(xml, key);
+	mic = strstr(xml, "kTCCServiceMicrophone");
+	rlog("ent: %s (pid %d): XML blob %u bytes; tcc.allow key %s; kTCCServiceMicrophone %s", who, pid, length,
+	    allow ? "PRESENT" : "absent", mic ? "PRESENT" : "absent");
+	if (allow != NULL) {
+		char part[220];
+		const char *p = allow + sizeof(key) - 1;
+
+		n = 0;
+		while (*p != 0 && n + 1 < sizeof(part) && n < 190) {
+			char c = *p++;
+
+			if (c == '\n' || c == '\r' || c == '\t') {
+				c = ' ';
+			}
+			part[n++] = c;
+		}
+		part[n] = 0;
+		rlog("ent: %s: tcc.allow =%s", who, part);
+	}
+}
+
+static void
+entitlements_look(void)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+	size_t len = 0;
+	struct kinfo_proc *list;
+	unsigned i, n, asked = 0;
+
+	if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len < sizeof(struct kinfo_proc)) {
+		rlog("ent: sysctl KERN_PROC_ALL size: %s", strerror(errno));
+		return;
+	}
+	len += sizeof(struct kinfo_proc) * 32;
+	list = (struct kinfo_proc *)malloc(len);
+	if (list == NULL) {
+		rlog("ent: malloc %lu: %s", (unsigned long)len, strerror(errno));
+		return;
+	}
+	if (sysctl(mib, 4, list, &len, NULL, 0) != 0) {
+		rlog("ent: sysctl KERN_PROC_ALL: %s", strerror(errno));
+		free(list);
+		return;
+	}
+	n = (unsigned)(len / sizeof(struct kinfo_proc));
+	for (i = 0; i < n; i++) {
+		char name[24];
+		unsigned j;
+
+		for (j = 0; j + 1 < sizeof(name) && j < sizeof(list[i].kp_proc.p_comm) && list[i].kp_proc.p_comm[j] != 0; j++) {
+			name[j] = list[i].kp_proc.p_comm[j];
+		}
+		name[j] = 0;
+		if (name[0] == 0) {
+			continue;
+		}
+		if (strstr(name, "VoiceMemos") != NULL || strcmp(name, "SpringBoard") == 0 || strcmp(name, "tccd") == 0 ||
+		    strcmp(name, "mediaserverd") == 0 || strcmp(name, "backboardd") == 0 || strcmp(name, "launchd") == 0) {
+			entitlements_of(name, list[i].kp_proc.p_pid);
+			asked++;
+		}
+	}
+	entitlements_of("rectest", getpid());
+	rlog("ent: %u processes listed, %u asked (rectest pid %d too)", n, asked, (int)getpid());
+	free(list);
 }
 
 /* ---- the iOS side: AVAudioSession and AVAudioRecorder -------------------------------------------------- */
@@ -484,6 +617,9 @@ main(int argc, char **argv)
 		if (i == 1 || i % 10 == 1) {
 			tcc_look();
 			mic_probe_kernel();
+		}
+		if (i <= 8 || i % 10 == 1) {
+			entitlements_look();
 		}
 		child = fork();
 		if (child == 0) {
