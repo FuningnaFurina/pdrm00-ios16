@@ -257,6 +257,15 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	/* the kernel's console log (and so the serial console / sweet ring) sees what the plug-in says too */
+	{
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+
+		if (fd >= 0) {
+			(void)write(fd, line, (size_t)n);
+			close(fd);
+		}
+	}
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */

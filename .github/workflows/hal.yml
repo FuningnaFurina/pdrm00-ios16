@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build HakiosAudio.driver
+      - name: Build HakiosAudio.driver and rectest
         run: |
           set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -19,9 +19,13 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -bundle \
             -framework CoreFoundation -I hal -o out/HakiosAudio.driver/HakiosAudio hal/audio_plugin.c
           cp hal/audio_plugin.plist out/HakiosAudio.driver/Info.plist
-          file out/HakiosAudio.driver/HakiosAudio
-          otool -L out/HakiosAudio.driver/HakiosAudio
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 \
+            -framework CoreFoundation -lobjc -I hal -o out/rectest hal/rectest.c
+          file out/HakiosAudio.driver/HakiosAudio out/rectest
+          otool -L out/HakiosAudio.driver/HakiosAudio out/rectest
       - uses: actions/upload-artifact@v4
         with:
           name: hakios-audio
-          path: out/HakiosAudio.driver
+          path: |
+            out/HakiosAudio.driver
+            out/rectest

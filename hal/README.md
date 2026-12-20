@@ -11,3 +11,12 @@ Install target in the root image: `/System/Library/Audio/Plug-Ins/HAL/HakiosAudi
 (the directory contents = `HakiosAudio` and `Info.plist`, not under `Contents/`).
 It also needs CoreAudio's `VirtualAudio.plugin` enabled in `/Library/Audio/Plug-Ins/HAL/`
 (currently parked at `/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin`).
+
+Local changes to the upstream copy (2026-12-20):
+
+- `say()` now also writes every line to `/dev/console`, so the plug-in's log reaches the serial console
+  and the kernel's 4 MiB ring (`sweet_ufs.c`), not only stderr of coreaudiod.
+- `rectest.c`: a boot-time probe (built by the same workflow to `out/rectest`, installed as `/usr/bin/rectest`
+  and started by a launchd job) that logs TCC state, reads `/dev/hakios-mic` directly for a second, then every
+  10 s in a child tries `AVAudioSession` (PlayAndRecord, active) and `AVAudioRecorder` for 3 s, with meters
+  and a WAV analysis. Everything to stdout and `/dev/console`.
