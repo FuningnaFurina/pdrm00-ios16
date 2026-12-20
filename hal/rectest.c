@@ -6,7 +6,7 @@
  *
  *   1. looks at what the privacy daemon (tccd) keeps in /private/var/mobile/Library/TCC;
  *   2. opens /dev/hakios-mic itself and reads a second of PCM -- the kernel's microphone path, without
- *      iOS or the HAL plug-in in the way;
+ *      iOS or the HAL plug-in in the way; both 1 and 2 are looked at again at every tenth attempt;
  *   3. every ten seconds, in a child process (so a crash there is reported and the loop goes on):
  *        AVAudioSession: category, recordPermission, isInputAvailable, availableInputs, currentRoute,
  *        setCategory:PlayAndRecord, setActive:YES, then AVAudioRecorder for three seconds into /tmp/rectest.wav,
@@ -476,13 +476,15 @@ main(int argc, char **argv)
 	console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	rlog("start (pid %d, uid %u, gid %u, up to %d attempts)", getpid(), (unsigned)getuid(), (unsigned)getgid(), attempts);
-	tcc_look();
-	mic_probe_kernel();
 	for (i = 1; i <= attempts; i++) {
 		pid_t child;
 		int status = 0;
 
 		sleep(8);
+		if (i == 1 || i % 10 == 1) {
+			tcc_look();
+			mic_probe_kernel();
+		}
 		child = fork();
 		if (child == 0) {
 			_exit(record_attempt(i) ? 0 : 1);
