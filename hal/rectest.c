@@ -605,20 +605,31 @@ main(int argc, char **argv)
 {
 	int attempts = argc > 1 ? atoi(argv[1]) : 90;
 	int i;
+	int probe_delay = argc > 2 ? atoi(argv[2]) : 150;	/* seconds to sleep before touching anything */
+	char delay_arg[16];
 
+	if (probe_delay < 0) {
+		probe_delay = 0;
+	}
+	snprintf(delay_arg, sizeof(delay_arg), "%d", probe_delay);
 	if (strstr(argv[0], "rectest_ent") != NULL) {
 		prog_tag = " ent";
 	}
 	(void)signal(SIGPIPE, SIG_IGN);
 	console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	clock_gettime(CLOCK_MONOTONIC, &started);
-	rlog("start (pid %d, uid %u, gid %u, up to %d attempts)", getpid(), (unsigned)getuid(), (unsigned)getgid(), attempts);
+	rlog("start (pid %d, uid %u, gid %u, up to %d attempts, first probe after %d s)", getpid(), (unsigned)getuid(), (unsigned)getgid(), attempts, probe_delay);
+	if (probe_delay > 0) {
+		rlog("putting the first probe off by %d s: nothing here touches /dev/hakios-mic, TCC or AVAudioSession before that", probe_delay);
+		sleep(probe_delay);
+		rlog("waited %d s; probing now", probe_delay);
+	}
 	/* Also run the same probe signed with the microphone entitlement, if that copy is installed. */
 	if (prog_tag[0] == 0 && access("/usr/bin/rectest_ent", X_OK) == 0) {
 		pid_t ent = fork();
 
 		if (ent == 0) {
-			execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", (char *)NULL);
+			execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", delay_arg, (char *)NULL);
 			_exit(127);
 		}
 		rlog("also running /usr/bin/rectest_ent (pid %d): the same probe signed with com.apple.private.tcc.allow = kTCCServiceMicrophone",
