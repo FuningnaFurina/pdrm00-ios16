@@ -644,6 +644,9 @@ record_attempt(int number)
 	BOOL ok;
 	unsigned long permission;
 
+	/* TCC.framework is ObjC: load it and call it in the forked child only.  The parent must stay
+	   ObjC-free, or fork() trips the ObjC fork-safety check (root10: child died with SIGABRT). */
+	tcc_preflight_look();
 	if (!load_audio_frameworks()) {
 		return false;
 	}
@@ -812,7 +815,6 @@ main(int argc, char **argv)
 		if (i == 1 || i % 10 == 1) {
 			tcc_look();
 			tcc_db_look();
-			tcc_preflight_look();
 			mic_probe_kernel();
 		}
 		if (i <= 8 || i % 10 == 1) {
