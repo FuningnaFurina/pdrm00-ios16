@@ -637,6 +637,63 @@ analyse(const char *path)
 	free(samples);
 }
 
+/* ---- AVAudioEngine, the way VoiceMemos records (inputNode + installTapOnBus) ---------------------------- */
+
+static volatile int eng_taps;
+static volatile unsigned long eng_frames;
+
+static bool
+engine_attempt(int number)
+{
+	id engine, input, format, error = NULL;
+	BOOL ok;
+	double sr = 0;
+	unsigned long ch = 0;
+
+	engine = send(send((id)objc_getClass("AVAudioEngine"), "alloc"), "init");
+	if (engine == NULL) {
+		rlog("attempt %d: engine: no AVAudioEngine", number);
+		return false;
+	}
+	input = send(engine, "inputNode");
+	rlog("attempt %d: engine: inputNode %p", number, (void *)input);
+	if (input == NULL) {
+		return false;
+	}
+	format = send(input, "outputFormatForBus:", 0UL);
+	if (format == NULL) {
+		format = send(input, "inputFormatForBus:", 0UL);
+	}
+	if (format != NULL) {
+		sr = ((double (*)(id, SEL))objc_msgSend)(format, sel("sampleRate"));
+		ch = ((unsigned long (*)(id, SEL))objc_msgSend)(format, sel("channelCount"));
+		rlog("attempt %d: engine: input format %.0f Hz, %lu ch (%s)", number, sr, ch, text(format));
+	} else {
+		rlog("attempt %d: engine: input format nil", number);
+	}
+	eng_taps = 0;
+	eng_frames = 0;
+	((void (*)(id, SEL, unsigned long, unsigned int, id, void (^)(id, id)))objc_msgSend)(input,
+	    sel("installTapOnBus:bufferSize:format:block:"), 0UL, 4096U, (id)NULL, ^(id buffer, id when) {
+		(void)when;
+		eng_taps++;
+		eng_frames += ((unsigned long (*)(id, SEL))objc_msgSend)(buffer, sel("frameLength"));
+	});
+	rlog("attempt %d: engine: tap installed on bus 0", number);
+	((void (*)(id, SEL))objc_msgSend)(engine, sel("prepare"));
+	error = NULL;
+	ok = ((BOOL (*)(id, SEL, id *))objc_msgSend)(engine, sel("startAndReturnError:"), &error);
+	rlog("attempt %d: engine: startAndReturnError: %s%s", number, ok ? "ok" : "FAILED: ", ok ? "" : text(error));
+	if (!ok) {
+		return false;
+	}
+	usleep(2500000);
+	rlog("attempt %d: engine: after 2.5 s: taps %d, frames %lu, running %s", number, (int)eng_taps, (unsigned long)eng_frames,
+	    ((BOOL (*)(id, SEL))objc_msgSend)(engine, sel("isRunning")) ? "yes" : "no");
+	((void (*)(id, SEL))objc_msgSend)(engine, sel("stop"));
+	return eng_taps > 0;
+}
+
 static bool
 record_attempt(int number)
 {
@@ -767,6 +824,11 @@ record_attempt(int number)
 		usleep(200000);
 		if (started) {
 			analyse(WAV_PATH);
+		}
+		if (started) {
+			bool engine_ok = engine_attempt(number);
+
+			rlog("attempt %d: engine test: %s", number, engine_ok ? "worked" : "did not work");
 		}
 		((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setActive:error:"), NO, (id *)0);
 		return started;
