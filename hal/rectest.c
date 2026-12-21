@@ -660,9 +660,9 @@ engine_attempt(int number)
 	if (input == NULL) {
 		return false;
 	}
-	format = send(input, "outputFormatForBus:", 0UL);
+	format = ((id (*)(id, SEL, unsigned long))objc_msgSend)(input, sel("outputFormatForBus:"), 0UL);
 	if (format == NULL) {
-		format = send(input, "inputFormatForBus:", 0UL);
+		format = ((id (*)(id, SEL, unsigned long))objc_msgSend)(input, sel("inputFormatForBus:"), 0UL);
 	}
 	if (format != NULL) {
 		sr = ((double (*)(id, SEL))objc_msgSend)(format, sel("sampleRate"));
