@@ -192,7 +192,7 @@ tcc_look(void)
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 
-static sqlite3 *(*sqlite_open)(const char *, sqlite3 **, int, const char *);
+static int (*sqlite_open)(const char *, sqlite3 **, int, const char *);
 static int (*sqlite_close)(sqlite3 *);
 static int (*sqlite_prepare)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
 static int (*sqlite_step)(sqlite3_stmt *);
