@@ -187,6 +187,157 @@ tcc_look(void)
 	}
 }
 
+/* ---- the TCC database itself, and the system's own answer -------------------------------------------------- */
+
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+
+static sqlite3 *(*sqlite_open)(const char *, sqlite3 **, int, const char *);
+static int (*sqlite_close)(sqlite3 *);
+static int (*sqlite_prepare)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+static int (*sqlite_step)(sqlite3_stmt *);
+static int (*sqlite_finalize)(sqlite3_stmt *);
+static int (*sqlite_columns)(sqlite3_stmt *);
+static const unsigned char *(*sqlite_cell)(sqlite3_stmt *, int);
+static const char *(*sqlite_error)(sqlite3 *);
+
+static void
+db_query(sqlite3 *db, const char *what, const char *sql, int most)
+{
+	sqlite3_stmt *st = NULL;
+	int rc, rows = 0;
+
+	rc = sqlite_prepare(db, sql, -1, &st, NULL);
+	if (rc != 0) {
+		rlog("tcc db: %s: prepare rc %d (%s)", what, rc, sqlite_error(db));
+		return;
+	}
+	while ((rc = sqlite_step(st)) == 100 /* SQLITE_ROW */ && rows < most) {
+		int n = sqlite_columns(st), c, used = 0;
+		char line[704];
+
+		line[0] = 0;
+		for (c = 0; c < n; c++) {
+			const char *t = (const char *)sqlite_cell(st, c);
+
+			if (used < (int)sizeof(line) - 80) {
+				used += snprintf(line + used, sizeof(line) - (size_t)used, "%s%s", c > 0 ? " | " : "", t ? t : "(null)");
+			}
+		}
+		rlog("tcc db: %s: %s", what, line);
+		rows++;
+	}
+	if (rc != 101 /* SQLITE_DONE */) {
+		rlog("tcc db: %s: step rc %d (%s)", what, rc, sqlite_error(db));
+	}
+	sqlite_finalize(st);
+}
+
+static void
+tcc_db_look(void)
+{
+	static const char *names[] = { "TCC.db", "TCC.db-wal", "TCC.db-shm" };
+	static const char *libs[] = { "/usr/lib/libsqlite3.dylib", "libsqlite3.dylib" };
+	void *lib = NULL;
+	sqlite3 *db = NULL;
+	int i, rc;
+
+	for (i = 0; i < 3; i++) {
+		char from[256], to[256], buf[65536];
+		int in, out;
+
+		snprintf(from, sizeof(from), "/private/var/mobile/Library/TCC/%s", names[i]);
+		snprintf(to, sizeof(to), "/tmp/tccdump.db%s", names[i] + 6);
+		in = open(from, O_RDONLY);
+		if (in < 0) {
+			continue;
+		}
+		out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (out < 0) {
+			rlog("tcc db: copy %s: %s", to, strerror(errno));
+			close(in);
+			continue;
+		}
+		{
+			long long total = 0;
+			ssize_t got;
+
+			while ((got = read(in, buf, sizeof(buf))) > 0) {
+				ssize_t put = 0;
+
+				while (put < got) {
+					ssize_t w = write(out, buf + put, (size_t)(got - put));
+
+					if (w <= 0) {
+						break;
+					}
+					put += w;
+				}
+				total += put;
+			}
+			rlog("tcc db: copied %s (%lld bytes)", names[i], total);
+		}
+		close(in);
+		close(out);
+	}
+	for (i = 0; i < 2 && lib == NULL; i++) {
+		lib = dlopen(libs[i], RTLD_NOW | RTLD_GLOBAL);
+	}
+	if (lib == NULL) {
+		rlog("tcc db: no sqlite library: %s", dlerror());
+		return;
+	}
+	*(void **)(&sqlite_open) = dlsym(lib, "sqlite3_open_v2");
+	*(void **)(&sqlite_close) = dlsym(lib, "sqlite3_close");
+	*(void **)(&sqlite_prepare) = dlsym(lib, "sqlite3_prepare_v2");
+	*(void **)(&sqlite_step) = dlsym(lib, "sqlite3_step");
+	*(void **)(&sqlite_finalize) = dlsym(lib, "sqlite3_finalize");
+	*(void **)(&sqlite_columns) = dlsym(lib, "sqlite3_column_count");
+	*(void **)(&sqlite_cell) = dlsym(lib, "sqlite3_column_text");
+	*(void **)(&sqlite_error) = dlsym(lib, "sqlite3_errmsg");
+	if (sqlite_open == NULL || sqlite_prepare == NULL || sqlite_step == NULL || sqlite_finalize == NULL ||
+	    sqlite_columns == NULL || sqlite_cell == NULL || sqlite_error == NULL) {
+		rlog("tcc db: the sqlite library has no functions we know");
+		return;
+	}
+	rc = sqlite_open("/tmp/tccdump.db", &db, 1 /* SQLITE_OPEN_READONLY */, NULL);
+	if (rc != 0 || db == NULL) {
+		rlog("tcc db: open rc %d (%s)", rc, db ? sqlite_error(db) : "no handle");
+		return;
+	}
+	db_query(db, "tables", "SELECT name FROM sqlite_master WHERE type = 'table'", 40);
+	db_query(db, "admin", "SELECT key, value FROM admin", 40);
+	db_query(db, "access",
+	    "SELECT service, client, client_type, auth_value, auth_reason, auth_version, policy_id, flags FROM access", 200);
+	db_query(db, "overrides", "SELECT * FROM access_overrides", 20);
+	if (sqlite_close != NULL) {
+		sqlite_close(db);
+	}
+}
+
+static void
+tcc_preflight_look(void)
+{
+	void *lib = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_NOW);
+	int (*preflight)(CFStringRef, CFDictionaryRef);
+	CFStringRef service;
+	int answer;
+
+	if (lib == NULL) {
+		rlog("tcc preflight: %s", dlerror());
+		return;
+	}
+	*(void **)(&preflight) = dlsym(lib, "TCCAccessPreflight");
+	if (preflight == NULL) {
+		rlog("tcc preflight: no TCCAccessPreflight");
+		return;
+	}
+	service = CFStringCreateWithCString(NULL, "kTCCServiceMicrophone", kCFStringEncodingUTF8);
+	answer = preflight(service, NULL);
+	rlog("tcc preflight kTCCServiceMicrophone: %d (0 granted, 1 denied, 2 unknown)", answer);
+	CFRelease(service);
+}
+
 /* ---- the kernel's microphone, read directly -------------------------------------------------------------- */
 
 static void
@@ -507,6 +658,18 @@ record_attempt(int number)
 		rlog("attempt %d: recordPermission '%c%c%c%c'", number, (int)(permission >> 24 & 0xff), (int)(permission >> 16 & 0xff),
 		    (int)(permission >> 8 & 0xff), (int)(permission & 0xff));
 	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("requestRecordPermission:"))) {
+		rlog("attempt %d: asking the system (requestRecordPermission)", number);
+		((void (*)(id, SEL, void (^)(BOOL)))objc_msgSend)(session, sel("requestRecordPermission:"), ^(BOOL granted) {
+			rlog("attempt %d: requestRecordPermission answered granted=%d", number, (int)granted);
+		});
+		usleep(1500000);
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("recordPermission"))) {
+			permission = ((unsigned long (*)(id, SEL))objc_msgSend)(session, sel("recordPermission"));
+			rlog("attempt %d: recordPermission after asking '%c%c%c%c'", number, (int)(permission >> 24 & 0xff),
+			    (int)(permission >> 16 & 0xff), (int)(permission >> 8 & 0xff), (int)(permission & 0xff));
+		}
+	}
 	rlog("attempt %d: input available: %s", number, ((BOOL (*)(id, SEL))objc_msgSend)(session, sel("isInputAvailable")) ? "yes" : "NO");
 	ports("available inputs", send(session, "availableInputs"));
 	ports("the route's inputs", send(send(session, "currentRoute"), "inputs"));
@@ -648,6 +811,8 @@ main(int argc, char **argv)
 		sleep(8);
 		if (i == 1 || i % 10 == 1) {
 			tcc_look();
+			tcc_db_look();
+			tcc_preflight_look();
 			mic_probe_kernel();
 		}
 		if (i <= 8 || i % 10 == 1) {

@@ -19,7 +19,7 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -bundle \
             -framework CoreFoundation -I hal -o out/HakiosAudio.driver/HakiosAudio hal/audio_plugin.c
           cp hal/audio_plugin.plist out/HakiosAudio.driver/Info.plist
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 \
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fblocks \
             -framework CoreFoundation -lobjc -I hal -o out/rectest hal/rectest.c
           cp out/rectest out/rectest_ent
           codesign --force --sign - --entitlements hal/rectest.entitlements out/rectest_ent
