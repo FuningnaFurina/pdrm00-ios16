@@ -43,7 +43,6 @@
 
 #define WAV_PATH "/tmp/rectest.wav"
 
-static int console_fd = -1;
 static struct timespec started;
 static const char *avfaudio_path;
 static const char *prog_tag = "";
@@ -81,8 +80,16 @@ rlog(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	(void)write(1, line, (size_t)n);
-	if (console_fd >= 0) {
-		(void)write(console_fd, line, (size_t)n);
+	{
+		/* Opened, written and closed for every line, the way the HAL plug-in says its
+		 * lines: one descriptor held open across the first sleep stopped reaching the
+		 * console after the first two lines. */
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+
+		if (fd >= 0) {
+			(void)write(fd, line, (size_t)n);
+			close(fd);
+		}
 	}
 }
 
@@ -616,7 +623,6 @@ main(int argc, char **argv)
 		prog_tag = " ent";
 	}
 	(void)signal(SIGPIPE, SIG_IGN);
-	console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	rlog("start (pid %d, uid %u, gid %u, up to %d attempts, first probe after %d s)", getpid(), (unsigned)getuid(), (unsigned)getgid(), attempts, probe_delay);
 	if (probe_delay > 0) {
