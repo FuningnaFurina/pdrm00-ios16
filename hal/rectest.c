@@ -15,6 +15,10 @@
  *        AVAudioSession: category, recordPermission, isInputAvailable, availableInputs, currentRoute,
  *        setCategory:PlayAndRecord, setActive:YES, then AVAudioRecorder for three seconds into /tmp/rectest.wav,
  *        its meters every half second, then the file read back (peak / RMS / each tenth of a second).
+ *   usage: rectest_ent [attempts] [probe_delay_seconds] [mode]
+ *   mode "engine": after the same session setup (setCategory PlayAndRecord, setActive YES), do not
+ *        use AVAudioRecorder; start AVAudioEngine with an inputNode tap only and print the NSError
+ *        if startAndReturnError: fails (the way VoiceMemos records, tested cold with nothing before it).
  *
  * Built by .github/workflows/hal.yml with xcrun --sdk iphoneos clang. Runtime-only ObjC like HakiOS's
  * record_test.c (the frameworks dlopen'd at run time, no AVFAudio link-time), so a missing framework is
@@ -46,6 +50,7 @@
 static struct timespec started;
 static const char *avfaudio_path;
 static const char *prog_tag = "";
+static const char *test_mode = "";
 
 static double
 since(const struct timespec *from)
@@ -683,7 +688,15 @@ engine_attempt(int number)
 	((void (*)(id, SEL))objc_msgSend)(engine, sel("prepare"));
 	error = NULL;
 	ok = ((BOOL (*)(id, SEL, id *))objc_msgSend)(engine, sel("startAndReturnError:"), &error);
-	rlog("attempt %d: engine: startAndReturnError: %s%s", number, ok ? "ok" : "FAILED: ", ok ? "" : text(error));
+	if (ok) {
+		rlog("attempt %d: engine: startAndReturnError: ok", number);
+	} else {
+		long code = error ? ((long (*)(id, SEL))objc_msgSend)(error, sel("code")) : 0;
+		id domain = error ? send(error, "domain") : NULL;
+
+		rlog("attempt %d: engine: startAndReturnError: FAILED: %s (domain %s, code %ld)", number, text(error), text(domain),
+		    code);
+	}
 	if (!ok) {
 		return false;
 	}
@@ -756,6 +769,16 @@ record_attempt(int number)
 	    ((BOOL (*)(id, SEL))objc_msgSend)(session, sel("isInputAvailable")) ? "yes" : "NO");
 	ports("available inputs after setActive", send(session, "availableInputs"));
 	ports("the route's inputs after setActive", send(send(session, "currentRoute"), "inputs"));
+
+	if (strcmp(test_mode, "engine") == 0) {
+		bool engine_ok;
+
+		rlog("attempt %d: engine-only mode: no AVAudioRecorder; starting AVAudioEngine now", number);
+		engine_ok = engine_attempt(number);
+		rlog("attempt %d: engine-only test: %s", number, engine_ok ? "worked" : "did not work");
+		((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setActive:error:"), NO, (id *)0);
+		return engine_ok;
+	}
 
 	{
 		typedef id (*InitURL)(id, SEL, id, id, id *);
@@ -843,6 +866,10 @@ main(int argc, char **argv)
 	int probe_delay = argc > 2 ? atoi(argv[2]) : 150;	/* seconds to sleep before touching anything */
 	char delay_arg[16];
 
+	if (argc > 3) {
+		test_mode = argv[3];	/* "engine": AVAudioEngine input tap only, no AVAudioRecorder before it */
+	}
+
 	if (probe_delay < 0) {
 		probe_delay = 0;
 	}
@@ -863,7 +890,11 @@ main(int argc, char **argv)
 		pid_t ent = fork();
 
 		if (ent == 0) {
-			execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", delay_arg, (char *)NULL);
+			if (argc > 3) {
+				execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", delay_arg, argv[3], (char *)NULL);
+			} else {
+				execl("/usr/bin/rectest_ent", "rectest_ent", argv[1] ? argv[1] : "90", delay_arg, (char *)NULL);
+			}
 			_exit(127);
 		}
 		rlog("also running /usr/bin/rectest_ent (pid %d): the same probe signed with com.apple.private.tcc.allow = kTCCServiceMicrophone",
