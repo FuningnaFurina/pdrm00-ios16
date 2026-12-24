@@ -19,6 +19,10 @@
  *   mode "engine": after the same session setup (setCategory PlayAndRecord, setActive YES), do not
  *        use AVAudioRecorder; start AVAudioEngine with an inputNode tap only and print the NSError
  *        if startAndReturnError: fails (the way VoiceMemos records, tested cold with nothing before it).
+ *   mode "vmm": do exactly what VoiceMemos's VMAudioService -__activateAudioSessionOnQueue:recording:error:
+ *        does (setCategory:mode:routeSharingPolicy:options:error: PlayAndRecord/Default/0/0xc, then
+ *        setPrefersNoInterruptionsFromSystemAlerts:YES, setEligibleForBTSmartRoutingConsideration:NO,
+ *        setActive:YES withOptions:0), print every NSError, then start the AVAudioEngine.
  *
  * Built by .github/workflows/hal.yml with xcrun --sdk iphoneos clang. Runtime-only ObjC like HakiOS's
  * record_test.c (the frameworks dlopen'd at run time, no AVFAudio link-time), so a missing framework is
@@ -707,6 +711,110 @@ engine_attempt(int number)
 	return eng_taps > 0;
 }
 
+/* ---- the exact session activation VMAudioService -__activateAudioSessionOnQueue:recording:error: does ----- */
+
+static void
+error_log(const char *what, id error)
+{
+	if (error == NULL) {
+		rlog("vmm: %s: (no NSError)", what);
+		return;
+	}
+	{
+		long code = ((long (*)(id, SEL))objc_msgSend)(error, sel("code"));
+		id domain = send(error, "domain");
+		id desc = send(error, "localizedDescription");
+		id info = send(error, "userInfo");
+
+		rlog("vmm: %s: %s (domain %s, code %ld)", what, text(desc), text(domain), code);
+		rlog("vmm: %s userInfo: %s", what, text(info));
+		rlog("vmm: %s description: %s", what, text(error));
+	}
+}
+
+static bool
+vmm_attempt(int number)
+{
+	id session, error = NULL, category, mode;
+	BOOL ok, engine_ok;
+
+	session = send((id)objc_getClass("AVAudioSession"), "sharedInstance");
+	if (session == NULL) {
+		rlog("vmm: no AVAudioSession");
+		return false;
+	}
+	rlog("vmm: session class %s", object_getClassName(session));
+	rlog("vmm: before: category %s, mode %s, routeSharingPolicy %lu, categoryOptions 0x%lx",
+	    text(send(session, "category")), text(send(session, "mode")),
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(session, sel("routeSharingPolicy")),
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(session, sel("categoryOptions")));
+	rlog("vmm: responds: setCategory:mode:routeSharingPolicy:options:error: %d, setPrefersNoInterruptionsFromSystemAlerts:error: %d, setEligibleForBTSmartRoutingConsideration:error: %d, setActive:withOptions:error: %d",
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("setCategory:mode:routeSharingPolicy:options:error:")),
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("setPrefersNoInterruptionsFromSystemAlerts:error:")),
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("setEligibleForBTSmartRoutingConsideration:error:")),
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel("respondsToSelector:"), sel("setActive:withOptions:error:")));
+	category = constant(avfaudio_path, "AVAudioSessionCategoryPlayAndRecord");
+	mode = constant(avfaudio_path, "AVAudioSessionModeDefault");
+	if (category == NULL || mode == NULL) {
+		rlog("vmm: constants missing: category %p mode %p", (void *)category, (void *)mode);
+		return false;
+	}
+	error = NULL;
+	ok = ((BOOL (*)(id, SEL, id, id, unsigned long, unsigned long, id *))objc_msgSend)(session,
+	    sel("setCategory:mode:routeSharingPolicy:options:error:"), category, mode, 0UL, 0xcUL, &error);
+	rlog("vmm: setCategory PlayAndRecord / mode Default / policy 0 / options 0xc: %s", ok ? "ok" : "FAILED");
+	if (!ok) {
+		static const unsigned long policies[] = { 0, 1 };
+		static const unsigned long options[] = { 0, 0x4, 0x8, 0xc, 0x10000 };
+		unsigned i, j;
+
+		error_log("setCategory", error);
+		for (i = 0; i < sizeof(policies) / sizeof(policies[0]); i++) {
+			for (j = 0; j < sizeof(options) / sizeof(options[0]); j++) {
+				error = NULL;
+				ok = ((BOOL (*)(id, SEL, id, id, unsigned long, unsigned long, id *))objc_msgSend)(session,
+				    sel("setCategory:mode:routeSharingPolicy:options:error:"), category, mode, policies[i], options[j], &error);
+				rlog("vmm:   try policy %lu options 0x%lx: %s%s", policies[i], options[j], ok ? "ok" : "FAILED ",
+				    ok ? "" : text(error));
+			}
+		}
+		error = NULL;
+		ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel("setCategory:error:"), category, &error);
+		rlog("vmm:   try plain setCategory:error: PlayAndRecord: %s%s", ok ? "ok" : "FAILED ", ok ? "" : text(error));
+		return false;
+	}
+	error = NULL;
+	ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setPrefersNoInterruptionsFromSystemAlerts:error:"), YES, &error);
+	rlog("vmm: setPrefersNoInterruptionsFromSystemAlerts YES: %s", ok ? "ok" : "FAILED");
+	if (!ok) {
+		error_log("setPrefersNoInterruptionsFromSystemAlerts", error);
+	}
+	error = NULL;
+	ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setEligibleForBTSmartRoutingConsideration:error:"), NO, &error);
+	rlog("vmm: setEligibleForBTSmartRoutingConsideration NO: %s", ok ? "ok" : "FAILED");
+	if (!ok) {
+		error_log("setEligibleForBTSmartRoutingConsideration", error);
+	}
+	error = NULL;
+	ok = ((BOOL (*)(id, SEL, BOOL, unsigned long, id *))objc_msgSend)(session, sel("setActive:withOptions:error:"), YES, 0UL, &error);
+	rlog("vmm: setActive YES withOptions 0: %s", ok ? "ok" : "FAILED");
+	if (!ok) {
+		error_log("setActive", error);
+		return false;
+	}
+	rlog("vmm: after setActive: input available %s, category %s, mode %s, routeSharingPolicy %lu, categoryOptions 0x%lx",
+	    ((BOOL (*)(id, SEL))objc_msgSend)(session, sel("isInputAvailable")) ? "yes" : "NO",
+	    text(send(session, "category")), text(send(session, "mode")),
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(session, sel("routeSharingPolicy")),
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(session, sel("categoryOptions")));
+	ports("available inputs", send(session, "availableInputs"));
+	ports("the route's inputs", send(send(session, "currentRoute"), "inputs"));
+	engine_ok = engine_attempt(number);
+	rlog("vmm: engine test: %s", engine_ok ? "worked" : "did not work");
+	((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setActive:error:"), NO, (id *)0);
+	return engine_ok;
+}
+
 static bool
 record_attempt(int number)
 {
@@ -719,6 +827,9 @@ record_attempt(int number)
 	tcc_preflight_look();
 	if (!load_audio_frameworks()) {
 		return false;
+	}
+	if (strcmp(test_mode, "vmm") == 0) {
+		return vmm_attempt(number);
 	}
 	session = send((id)objc_getClass("AVAudioSession"), "sharedInstance");
 	if (session == NULL) {
