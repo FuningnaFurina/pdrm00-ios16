@@ -732,12 +732,81 @@ error_log(const char *what, id error)
 	}
 }
 
+/* ---- what VoiceMemos uses to pick the file it records into ------------------------------------------------ */
+
+static void
+vm_probe(void)
+{
+	void *framework = dlopen("/System/Library/PrivateFrameworks/VoiceMemos.framework/VoiceMemos", RTLD_NOW | RTLD_GLOBAL);
+	const char *why = framework ? NULL : dlerror();
+	Class model, service;
+	id now, url, manager, group_url;
+
+	rlog("vmprobe: dlopen VoiceMemos.framework %p (%s)", framework, framework ? "ok" : (why ? why : "?"));
+	model = objc_getClass("RCSavedRecordingsModel");
+	rlog("vmprobe: RCSavedRecordingsModel %p", (void *)model);
+	if (model) {
+		SEL standard = sel("standardURLForRecordingWithCreationDate:");
+		BOOL answers = ((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)model, sel("respondsToSelector:"), standard);
+
+		rlog("vmprobe: standardURLForRecordingWithCreationDate: responds %d", (int)answers);
+		if (answers) {
+			now = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSDate"), sel("date"));
+			url = ((id (*)(id, SEL, id))objc_msgSend)((id)model, standard, now);
+			rlog("vmprobe: standardURL -> %p %s", (void *)url, url ? text(url) : "(nil)");
+		}
+	}
+	service = objc_getClass("RCSSavedRecordingService");
+	rlog("vmprobe: RCSSavedRecordingService %p", (void *)service);
+	if (service) {
+		id shared = ((id (*)(id, SEL))objc_msgSend)((id)service, sel("sharedService"));
+
+		rlog("vmprobe: sharedService -> %p (%s)", (void *)shared, shared ? object_getClassName(shared) : "-");
+	}
+	manager = (id)objc_getClass("NSFileManager");
+	manager = manager ? send(manager, "defaultManager") : NULL;
+	if (manager) {
+		SEL group = sel("containerURLForSecurityApplicationGroupIdentifier:");
+
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel("respondsToSelector:"), group)) {
+			group_url = ((id (*)(id, SEL, id))objc_msgSend)(manager, group, (id)@"group.com.apple.VoiceMemos.shared");
+			rlog("vmprobe: group container url -> %p %s", (void *)group_url, group_url ? text(group_url) : "(nil)");
+		}
+	}
+	{
+		static const char *dirs[] = {
+			"/private/var/mobile/Containers/Data/Application",
+			"/private/var/mobile/Containers/Shared/AppGroup",
+		};
+		unsigned i;
+
+		for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+			DIR *dir = opendir(dirs[i]);
+			struct dirent *e;
+			int n = 0;
+
+			if (dir != NULL) {
+				while ((e = readdir(dir)) != NULL) {
+					if (e->d_name[0] != '.') {
+						n++;
+					}
+				}
+				closedir(dir);
+			}
+			rlog("vmprobe: %s entries %d", dirs[i], n);
+		}
+	}
+}
+
 static bool
 vmm_attempt(int number)
 {
 	id session, error = NULL, category, mode;
 	BOOL ok, engine_ok;
 
+	if (number == 1) {
+		vm_probe();
+	}
 	session = send((id)objc_getClass("AVAudioSession"), "sharedInstance");
 	if (session == NULL) {
 		rlog("vmm: no AVAudioSession");
