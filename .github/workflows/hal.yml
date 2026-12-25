@@ -23,10 +23,14 @@ jobs:
             -framework CoreFoundation -lobjc -I hal -o out/rectest hal/rectest.c
           cp out/rectest out/rectest_ent
           codesign --force --sign - --entitlements hal/rectest.entitlements out/rectest_ent
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fobjc-arc -fblocks -dynamiclib \
+            -framework Foundation -install_name @executable_path/libvmhook.dylib \
+            -o out/libvmhook.dylib hal/vmhook.m
+          codesign --force --sign - out/libvmhook.dylib
           codesign -dvv out/rectest_ent 2>&1 || true
           codesign -d --entitlements :- out/rectest_ent 2>/dev/null || true
-          file out/HakiosAudio.driver/HakiosAudio out/rectest out/rectest_ent
-          otool -L out/HakiosAudio.driver/HakiosAudio out/rectest out/rectest_ent
+          file out/HakiosAudio.driver/HakiosAudio out/rectest out/rectest_ent out/libvmhook.dylib
+          otool -L out/HakiosAudio.driver/HakiosAudio out/rectest out/rectest_ent out/libvmhook.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: hakios-audio
@@ -34,3 +38,4 @@ jobs:
             out/HakiosAudio.driver
             out/rectest
             out/rectest_ent
+            out/libvmhook.dylib
