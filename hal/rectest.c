@@ -769,7 +769,10 @@ vm_probe(void)
 		SEL group = sel("containerURLForSecurityApplicationGroupIdentifier:");
 
 		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel("respondsToSelector:"), group)) {
-			group_url = ((id (*)(id, SEL, id))objc_msgSend)(manager, group, (id)@"group.com.apple.VoiceMemos.shared");
+			id group_name = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
+			    sel("stringWithUTF8String:"), "group.com.apple.VoiceMemos.shared");
+
+			group_url = ((id (*)(id, SEL, id))objc_msgSend)(manager, group, group_name);
 			rlog("vmprobe: group container url -> %p %s", (void *)group_url, group_url ? text(group_url) : "(nil)");
 		}
 	}
