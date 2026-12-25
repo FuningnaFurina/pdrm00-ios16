@@ -20,6 +20,9 @@
 #import <string.h>
 #import <errno.h>
 #import <sys/types.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <dlfcn.h>
 
 static void vmlog(NSString *fmt, ...) {
     @autoreleasepool {
@@ -77,15 +80,42 @@ static NSString *vmerr(__unsafe_unretained NSError *e) {
 } while (0)
 
 static Class vm_audio_session_class(void) {
-    Class c = NSClassFromString(@"AVAudioSession");
-    if (!c) return Nil;
-    id si = ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("sharedInstance"));
-    if (si) {
-        Class k = object_getClass(si);
-        vmlog(@"AVAudioSession sharedInstance is %@", NSStringFromClass(k));
-        if (k) return k;
+    /* Do NOT call +[AVAudioSession sharedInstance] here: this runs in a dyld
+       constructor and triggering the audio-session XPC client at that point
+       left VoiceMemos hanging in launch and aborting.  AVAudioSession is a
+       direct dependency of VoiceMemos, so its class already exists. */
+    return NSClassFromString(@"AVAudioSession");
+}
+
+static void vm_crash_handler(int sig) {
+    void *bt[48];
+    int n = backtrace(bt, 48);
+    char line[512];
+    int l = snprintf(line, sizeof(line), "vmhook: CRASH sig %d pid %d\n", sig, getpid());
+    int fd = open("/dev/console", O_WRONLY | O_APPEND | O_NONBLOCK);
+    if (fd >= 0) { ssize_t w = write(fd, line, (size_t)l); (void)w; }
+    ssize_t w2 = write(2, line, (size_t)l); (void)w2;
+    for (int i = 0; i < n; i++) {
+        Dl_info di;
+        const char *fn = "?";
+        unsigned long off = 0;
+        if (dladdr(bt[i], &di) && di.dli_fname) {
+            fn = di.dli_fname;
+            off = (unsigned long)((char *)bt[i] - (char *)di.dli_fbase);
+            if (di.dli_sname) {
+                l = snprintf(line, sizeof(line), "vmhook: bt[%d] %s+0x%lx (%s)\n", i, fn, off, di.dli_sname);
+            } else {
+                l = snprintf(line, sizeof(line), "vmhook: bt[%d] %s+0x%lx\n", i, fn, off);
+            }
+        } else {
+            l = snprintf(line, sizeof(line), "vmhook: bt[%d] %p\n", i, bt[i]);
+        }
+        if (fd >= 0) { ssize_t w = write(fd, line, (size_t)l); (void)w; }
+        w2 = write(2, line, (size_t)l); (void)w2;
     }
-    return c;
+    if (fd >= 0) close(fd);
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 #pragma mark - AVAudioSession wrappers
@@ -320,12 +350,18 @@ static void h_rc_toggle(__unsafe_unretained id self, SEL _cmd) {
 
 __attribute__((constructor)) static void vmhook_init(void) {
     @autoreleasepool {
+        vmlog(@"begin");
+        signal(SIGABRT, vm_crash_handler);
+        signal(SIGSEGV, vm_crash_handler);
+        signal(SIGBUS, vm_crash_handler);
+        signal(SIGILL, vm_crash_handler);
         vmlog(@"loaded pid=%d uid=%d euid=%d home=%@ bundle=%@", getpid(), getuid(), geteuid(),
               NSHomeDirectory(), [[NSBundle mainBundle] bundleIdentifier]);
         NSURL *g = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.VoiceMemos.shared"];
         vmlog(@"group container: %@", g);
 
         Class asc = vm_audio_session_class();
+        vmlog(@"AVAudioSession class: %@", NSStringFromClass(asc));
         HOOK(asc, "setCategory:mode:routeSharingPolicy:options:error:", h_as_setCategoryMode, o_as_setCategoryMode);
         HOOK(asc, "setCategory:error:", h_as_setCategory, o_as_setCategory);
         HOOK(asc, "setMode:error:", h_as_setMode, o_as_setMode);
