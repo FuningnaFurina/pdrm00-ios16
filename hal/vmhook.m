@@ -63,6 +63,92 @@ static NSString *vmerr(__unsafe_unretained NSError *e) {
     return s;
 }
 
+// ---- root20 diagnostics: why does +sharedApplicationModel throw? -------------
+extern int csops(int pid, unsigned int ops, void *useraddr, size_t usersize);
+
+static void vm_ent_probe(void) {
+    unsigned char buf[8192];
+    int n = csops(getpid(), 7 /* CS_OPS_ENTITLEMENTS_BLOB */, buf, sizeof(buf));
+    vmlog(@"csops entitlements -> %d", n);
+    if (n > 0) {
+        char tmp[8193];
+        size_t l = (size_t)n < sizeof(tmp) - 1 ? (size_t)n : sizeof(tmp) - 1;
+        memcpy(tmp, buf, l);
+        tmp[l] = 0;
+        vmlog(@"  blob %d bytes: application-groups=%d tcc.allow=%d container-required=%d",
+              n, strstr(tmp, "application-groups") != NULL,
+              strstr(tmp, "tcc.allow") != NULL,
+              strstr(tmp, "container-required") != NULL);
+    }
+}
+
+static void vm_sectask_probe(void) {
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_GLOBAL);
+    if (!sec) { vmlog(@"sectask: Security not loadable"); return; }
+    typedef const void *(*create_fn)(void *);
+    typedef void *(*get_fn)(const void *, const void *, void *);
+    create_fn cf = (create_fn)dlsym(sec, "SecTaskCreateFromSelf");
+    get_fn gf = (get_fn)dlsym(sec, "SecTaskCopyValueForEntitlement");
+    if (!cf || !gf) { vmlog(@"sectask: symbols missing"); return; }
+    const void *task = cf(NULL);
+    id v = (__bridge_transfer id)gf(task, (__bridge const void *)@"com.apple.security.application-groups", NULL);
+    vmlog(@"SecTask application-groups: %@", v);
+}
+
+static void vm_uncaught(NSException *e) {
+    vmlog(@"UNCAUGHT %@: %@", e.name, e.reason);
+    vmlog(@"UNCAUGHT stack: %@", [e callStackSymbols]);
+}
+
+static id (*o_ns_exc_init)(__unsafe_unretained id, SEL, __unsafe_unretained id, __unsafe_unretained id, __unsafe_unretained id);
+static id h_ns_exc_init(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id name, __unsafe_unretained id reason, __unsafe_unretained id userInfo) {
+    vmlog(@"NSException init %@: %@", name, reason);
+    return o_ns_exc_init(self, _cmd, name, reason, userInfo);
+}
+
+static NSURL *(*o_fm_group)(__unsafe_unretained id, SEL, __unsafe_unretained id);
+static NSURL *h_fm_group(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id ident) {
+    NSURL *u = o_fm_group(self, _cmd, ident);
+    vmlog(@"NSFileManager containerURLForSecurityApplicationGroupIdentifier:%@ -> %@", ident, u);
+    return u;
+}
+
+static id (*o_rc_sharedContainer)(id, SEL);
+static id h_rc_sharedContainer(id self, SEL _cmd) {
+    vmlog(@"+[RCPersistentContainer sharedContainer] enter");
+    id r = nil;
+    @try {
+        r = o_rc_sharedContainer(self, _cmd);
+        vmlog(@"  sharedContainer -> %p", (__bridge void *)r);
+    } @catch (NSException *e) {
+        vmlog(@"  sharedContainer CAUGHT %@: %@", e.name, e.reason);
+        @throw;
+    }
+    return r;
+}
+
+static id (*o_ram_init)(__unsafe_unretained id, SEL, __unsafe_unretained id, long);
+static id h_ram_init(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id container, long ctype) {
+    vmlog(@"-[RCApplicationModel initWithContainer:%@ concurrencyType:%ld] enter", container, ctype);
+    id r = nil;
+    @try {
+        r = o_ram_init(self, _cmd, container, ctype);
+        vmlog(@"  initWithContainer ok %p", (__bridge void *)r);
+    } @catch (NSException *e) {
+        vmlog(@"  initWithContainer CAUGHT %@: %@", e.name, e.reason);
+        @throw;
+    }
+    return r;
+}
+
+static void vm_hook_class_method(Class cls, const char *selname, IMP repl, IMP *oldp, const char *label) {
+    if (!cls) { vmlog(@"! hookcm: no class for %s", label); return; }
+    Method m = class_getClassMethod(cls, sel_registerName(selname));
+    if (!m) { vmlog(@"! hookcm: +[%s %s] not found", class_getName(cls), selname); return; }
+    *oldp = method_setImplementation(m, repl);
+    vmlog(@"hook +[%s %s] types=%s", class_getName(cls), selname, method_getTypeEncoding(m));
+}
+
 // Install `repl` on -[cls selname], remembering the previous IMP in `old`.  If the
 // method is inherited the superclass Method is patched in place (shared), which is
 // what we want.  The old IMP is stored with the wrapper's exact function type.
@@ -359,6 +445,18 @@ __attribute__((constructor)) static void vmhook_init(void) {
               NSHomeDirectory(), [[NSBundle mainBundle] bundleIdentifier]);
         NSURL *g = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.VoiceMemos.shared"];
         vmlog(@"group container: %@", g);
+        vm_ent_probe();
+        vm_sectask_probe();
+        NSSetUncaughtExceptionHandler(vm_uncaught);
+
+        Class exc = NSClassFromString(@"NSException");
+        HOOK(exc, "initWithName:reason:userInfo:", h_ns_exc_init, o_ns_exc_init);
+        Class fm = NSClassFromString(@"NSFileManager");
+        HOOK(fm, "containerURLForSecurityApplicationGroupIdentifier:", h_fm_group, o_fm_group);
+        Class pc = NSClassFromString(@"RCPersistentContainer");
+        vm_hook_class_method(pc, "sharedContainer", (IMP)h_rc_sharedContainer, (IMP *)&o_rc_sharedContainer, "RCPersistentContainer sharedContainer");
+        Class ram = NSClassFromString(@"RCApplicationModel");
+        HOOK(ram, "initWithContainer:concurrencyType:", h_ram_init, o_ram_init);
 
         Class asc = vm_audio_session_class();
         vmlog(@"AVAudioSession class: %@", NSStringFromClass(asc));
