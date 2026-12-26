@@ -1,4 +1,14 @@
-# 下一次开工（刷新于 2026-12-26 19:25）
+# 下一次开工（刷新于 2026-12-26 20:15）
+
+## 最新（12-26 20:15）：**离线推进① 音量上键：补丁 0161（只读 GPIO6 寄存器审计）已提交 xnu CI；同时 round24/watch-root24 仍在等用户进 TWRP（root24/m7bo 就绪）**
+- 取证（m27942–m28009）：logs/serial-*.txt + logs/ring22.txt 中 `SWEET KEYS: key=1` 事件批量分析。多数启动（m7at/au/av/aw、m7aj、m7bj、root8/10–13/17/20 等）按键正常 down=1→down=0（gpio 0→0x1）；但 m7ae/m7ah/m7ai/m7ak/m7al/m7as/m7bb/m7bc/root16b/root6c/ring22 出现「key=1 down=1 后不再 down=0、gpio 恒 0」卡死，且多为按住期间又按了 key=2/key=0（或触发 SOS：m7an/m7ao/m7ar/m7bc/root16b/root6c/ring22 出现 `exec sosd`+`InCallService` 后日志即止——这类是 SOS 长按未松手，不算 bug）。真正无 SOS 的卡死样本：m7ae/m7ah/m7ai/m7ak/m7al/m7as/m7bb。read error 稀少（如 m7ah 8005/8263/9619/10148/11888），可能因一路读失败时保留旧 state。间歇性、重启恢复。
+- 代码复核 /root/work/x158/xnu/bsd/dev/sweet_keys.c：keys_read 经 keys_obs（0x0e600000）APID 页命令字读 PMIC；gpio 读 `keys_gpio_base+0x10`（0x10=RT_STS），bit0=0 即按下（`now = !(gpio&1)`）；keys_thread 每 20 ms 轮询 pon（0x810：b0 power/b1 RESIN）、gpio（0xc5 → GPIO6 → key1=音量上）、gpio2（0xc6 → GPIO7 → key2=音量下）。PMIC 寄存器定义与 mainline pinctrl-spmi-gpio.c 一致（TYPE 0x04、SUBTYPE 0x05、RT_STS 0x10、MODE_CTL 0x40、DIG_VIN_CTL 0x41、DIG_PULL_CTL 0x42、DIG_IN_CTL 0x43、DIG_OUT_CTL 0x45、EN_CTL 0x46）。
+- **xnu 0161**：`xnu/patches/0161-sweet-keys-hold-dump.patch`（2627 B，WSL 生成 `/root/work/ios16/0161-sweet-keys-hold-dump.patch`，备份 `/root/work/x158/sweet_keys.c.pre0161`，已应用于 `/root/work/x158/xnu/bsd/dev/sweet_keys.c`，`patch -p1 --dry-run` 通过）：
+  - 新增 `keys_dump_gpio(tag, apid)`：只读读 subtype(0x05)/mode(0x40)/vin(0x41)/pull(0x42)/din(0x43)/dout(0x45)/en(0x46)/rt(base+0x10)，打印 `SWEET KEYS: <tag> apid=%u ok=%d subtype=%#x mode=%#x vin=%#x pull=%#x din=%#x dout=%#x en=%#x rt=%#x`。
+  - keys_thread 循环内：`gok && gpio bit0==0` 时累计 `keys_gpio_held`，在 150/500/1500 次及之后每 1500 次（3 s/10 s/30 s/每 30 s）打印 `gpio still down after %u polls (~%u ms)` + dump (`gpio held` 与 `gpio2 ref`)；松开且累计≥50 次（1 s）打印 `gpio released after %u polls (~%u ms)`；初始化末尾 dump `gpio init`/`gpio2 init`。全部只读，不改任何寄存器与按键逻辑。
+  - 已提交：BASE=55104e7658e937a481b63090b480c4d498d28d57 → **COMMIT=90a697eefae5a8ba3e70f0ab4714fff706479e04**（blob 8b39988fb2ecbfe5e49d6db00533184001a43a3e）。xnu CI 监视 job **pwsh-18b4cedbe4a54279**（`tools\wait-run-retry.ps1 -HeadSha 90a697ee… -TotalMin 240 *> logs\xnu-0161-wait.log`）。CI 成功后可据日志：①正常短按的 8 寄存器基线（每次 gpio init 也有）；②卡死时是否 pin 被配置成输出/关闭输入/改拉/VIN 异常，或 rt 仍 0 而 din=1（硬件/外部拉低）。**实测需用户进 TWRP 刷新内核后按住音量上键**（不急着叫用户；等 root24 时机一起做）。
+- 仍挂着：round24 job pwsh-f24d8ea1f0c74f5f（等 TWRP adb → 刷 root24 → boot m2-m7bo.img（优先，含 k46=0160+0159）→ 抓 serial-root24.txt）；watch-root24 job pwsh-9e52702e53344512（盯 DONE/DISPLAY-ON/AVW-MOBILE）。
+- 小坑：`Start-Process powershell -RedirectStandardOutput logs\x…log` 没产出文件、进程也随即消失（别用）；用 pwsh 工具 run_in_background 直接跑 `powershell -File … *> logs\…` 才稳。gh-commit-files.ps1 需在仓库根运行（否则找不到 hal/rectest.c）。
 
 ## 2026-12-26 19:58 用户要求对照与自查（回应 m27859「白瞎，还记得我给你提的要求吗，你有认真执行吗？」；TASK AS OF 12-26 19:58，phone 未连、round24 仍等 TWRP）
 
