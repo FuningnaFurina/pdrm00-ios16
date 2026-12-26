@@ -1,0 +1,75 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -42,6 +42,7 @@
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+ static int keys_sleep_chan;
++static unsigned keys_gpio_held;
+ 
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+@@ -95,6 +96,27 @@
+ }
+ 
+ 
++/* Read-only register audit used to tell a held key from a stuck pin. */
++static void
++keys_dump_gpio(const char *tag, uint16_t apid)
++{
++	uint8_t subtype = 0, mode = 0, vin = 0, pull = 0, din = 0, dout = 0, en = 0, rt = 0;
++	bool ok;
++	if (apid == KEYS_NO_APID) {
++		return;
++	}
++	ok = keys_read(apid, 0x05u, &subtype);
++	ok = keys_read(apid, 0x40u, &mode) & ok;
++	ok = keys_read(apid, 0x41u, &vin) & ok;
++	ok = keys_read(apid, 0x42u, &pull) & ok;
++	ok = keys_read(apid, 0x43u, &din) & ok;
++	ok = keys_read(apid, 0x45u, &dout) & ok;
++	ok = keys_read(apid, 0x46u, &en) & ok;
++	ok = keys_read(apid, keys_gpio_base + 0x10u, &rt) & ok;
++	printf("SWEET KEYS: %s apid=%u ok=%d subtype=%#x mode=%#x vin=%#x pull=%#x din=%#x dout=%#x en=%#x rt=%#x\n",
++	    tag, apid, ok, subtype, mode, vin, pull, din, dout, en, rt);
++}
++
+ /* A GPIO pin is only usable if firmware left it enabled as an input. */
+ static bool
+ keys_pin_ready(uint16_t apid)
+@@ -157,6 +179,27 @@
+ 			now[keys_resin_key] = !!(pon & 2u);
+ 			ok[keys_resin_key] = pok;
+ 		}
++
++		/* Read-only diagnostic: dump pin configuration if gpio stays low. */
++		if (gok && keys_gpio_apid != KEYS_NO_APID) {
++			if (!(gpio & 1u)) {
++				keys_gpio_held++;
++				if (keys_gpio_held == 150u || keys_gpio_held == 500u ||
++				    keys_gpio_held == 1500u ||
++				    (keys_gpio_held > 1500u && keys_gpio_held % 1500u == 0u)) {
++					printf("SWEET KEYS: gpio still down after %u polls (~%u ms)\n",
++					    keys_gpio_held, keys_gpio_held * 20u);
++					keys_dump_gpio("gpio held", keys_gpio_apid);
++					keys_dump_gpio("gpio2 ref", keys_gpio2_apid);
++				}
++			} else if (keys_gpio_held != 0u) {
++				if (keys_gpio_held >= 50u) {
++					printf("SWEET KEYS: gpio released after %u polls (~%u ms)\n",
++					    keys_gpio_held, keys_gpio_held * 20u);
++				}
++				keys_gpio_held = 0;
++			}
++		}
+ 		if (!pok || (keys_gpio_apid != KEYS_NO_APID && !gok) ||
+ 		    (keys_gpio2_apid != KEYS_NO_APID && !g2ok)) {
+ 			if ((errors++ % 250u) == 0) {
+@@ -255,6 +298,8 @@
+ 	if (!pok && !gok && !g2ok) {
+ 		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+ 	}
++	keys_dump_gpio("gpio init", keys_gpio_apid);
++	keys_dump_gpio("gpio2 init", keys_gpio2_apid);
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
