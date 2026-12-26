@@ -1,6 +1,14 @@
-# 下一次开工（刷新于 2026-12-26 20:33）
+# 下一次开工（刷新于 2026-12-26 20:48）
 
-## 最新（12-26 20:33）：**0161 xnu CI 排队中；0162 电池判定诊断补丁已生成并暂存 repo xnu/patches（未提交，避免并发取消 0161 CI）；round24 改为优先 m7bp（k47=0159+0160+0161），等用户进 TWRP**
+## 最新（12-26 20:48）：**0161 CI 成功并已出 k47/m2-m7bp.img；0162 已提交（2f6b2afd，run 51949794597 排队中）→ build-m7bq 自动构建中；round24 等待用户进 TWRP（root24 就绪）**
+- k47（xnu 0161 成功 run 51946020361 attempt 2，artifact xnu-kernel 17911879413 61,111,579 B）：kernel 17,392,920 B sha256 ee6ebc7f… md5 1C7568CF…；payload-m7bp 16,820,688 B；**m2-m7bp.img 89,545,152 B md5 60ECAC46FC1569423982925D7DB82C7F**（20:46:20 DONE，logs\build-m7bp.log）。
+- 0162 commit **2f6b2afd1d0d30ac1b4ddf5499fd5026b205dce7**（BASE b1b4beba…，blob eb635c5e…）；等待 job **pwsh-6f68f10c8d6841de**（logs\xnu-0162-wait.log，2026-12-26 20:47:14 起 run 51949794597 queued）；构建 job **pwsh-3e92a2126805457c**（build-m7bq.ps1 → logs\build-m7bq.log，输出 m2-m7bq.img，预计 kernel 为 k48=0159+0160+0161+0162）。
+- 若用户进 TWRP：当前 round24 job **pwsh-9f358e61108f4247** 是 20:18 版脚本（boot 优先 m7bp，无 m7bq 判断）→ 会刷 root24 并 boot m2-m7bp.img（k47，含 0159+0160+0161）；若想带上 0162 电池日志需在 m7bq 生成后重起 round24 job（新脚本优先 m7bq）。watch-root24 job **pwsh-9e52702e53344512** 在跑。手机未连（20:48 adb 空）。
+- 预期 root24 日志看点：rectest 的 `SWEET Sandbox: issued …`（0159 首次实际运行）、`avw: [root]/[mobile] AVAssetWriter init/startWriting` 是否摆脱 -17508/-17507；若 boot k47 则无 0162 行；`SWEET KEYS: gpio init / gpio held / gpio released`（0161 只读寄存器审计）；`SWEET BATTERY 0162: … state=.. capable=.. charging=.. full=..`（若 k48）。
+- 已提交（不触发 xnu CI）：notes 71f3671b；docs/08-交付清单与刷机流程.md + tools/build-m7bq.ps1 + tools/round24.ps1 + tools/_mk0162.py（b1b4beba）。
+- 坑记录：build-m7bq.ps1 曾被 Python 写坏尾部（t.find 返回 -1 时切片处理不当）已用 apply_patch 修好；PowerShell 里别用内嵌 `\"` 拼 python heredoc（容易把 PS 引号弄崩）。
+
+## 12-26 20:33：**0161 xnu CI 排队中；0162 电池判定诊断补丁已生成并暂存 repo xnu/patches（未提交，避免并发取消 0161 CI）；round24 改为优先 m7bp（k47=0159+0160+0161），等用户进 TWRP**
 - 0161 CI：run 51946020361（head 90a697ee）attempt 1/2 均 queued（20:15→20:32）；等待 job **pwsh-18b4cedbe4a54279**（logs\xnu-0161-wait.log）；k47 成功后会由 **build-m7bp job pwsh-8e6143db00204d63** 自动下载+pull 生成 `m2-m7bp.img`（logs\build-m7bp.log）。
 - **0162 电池判定诊断**（离线推进④充电状态显示）：
   - 背景：所有 root 日志 `SWEET BATTERY: PM8150B fg-gen4, NN% NNNNmV external=1 charging=0`（root23 87% 4338mV）；charge 判定 SweetBattery.cpp pollPm8150b()（lines 285-358）：`state = charger(0x1006) & 7`（0 INHIBIT、1 TRICKLE、2 PRE、3 FULLON、4 TAPER、5 TERMINATE、6 PAUSE、7 DISABLE），`capable = external && (path&1) && !(path&0x40) && ((path&0x10 && usbPresent) || (path&0x08 && dcPresent))`，`charging = capable && state 1..4 && !(error&2) && !(temperature&0x0c)`，`full = external && state==5 && !(error&2)`；publish() 只打印 `external/charging` → 无法区分卡在哪一步。红线 PMIC 只读，不做写使能。
