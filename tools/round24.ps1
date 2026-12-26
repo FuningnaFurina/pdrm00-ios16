@@ -44,8 +44,11 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep 2
 }
 Say ("fastboot: " + ($f -join ' | '))
+$bootImg = 'port\pdrm00\shim\m2-m7bn.img'
+if (Test-Path 'port\pdrm00\shim\m2-m7bo.img') { $bootImg = 'port\pdrm00\shim\m2-m7bo.img' }
+Say ("boot image: " + $bootImg)
 $ErrorActionPreference = 'Continue'
-& $fb boot port\pdrm00\shim\m2-m7bn.img 2>&1 | ForEach-Object { Say $_ }
+& $fb boot $bootImg 2>&1 | ForEach-Object { Say $_ }
 $ErrorActionPreference = 'Stop'
 Say "starting serial capture"
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\capture-when-present.ps1 -Name root24 -WaitMin 30 -MaxSecs 2700 2>&1 | ForEach-Object { Say $_ }
