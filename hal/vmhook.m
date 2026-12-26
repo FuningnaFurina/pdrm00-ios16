@@ -23,6 +23,7 @@
 #include <execinfo.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 static void vmlog(NSString *fmt, ...) {
     @autoreleasepool {
@@ -432,20 +433,18 @@ static void h_rc_toggle(__unsafe_unretained id self, SEL _cmd) {
     vmlog(@"  toggleRecording returned");
 }
 
-// CoreMedia's Fig sandbox registration (fsbxpc_sandboxRegisterURLCommon) does
-// open(O_RDONLY) + realpath on the output URL before AVAssetWriter can start.
-// The recordings URL does not exist yet at that point, so openAudioFile in
-// voicememod fails with OSStatus -17508.  Pre-create an empty file at the URL
-// the app just produced (the daemon later opens and writes it for real).
+// Diagnostic only.  Earlier we pre-created an empty file here on the theory
+// that the sandbox registration needed an existing path; that made AVAssetWriter
+// fail with OSStatus -12412 ("Cannot Save", -11823), so the file must be left
+// to assetWriter itself to create.
 static NSURL *(*o_rcm_stdURL)(__unsafe_unretained id, SEL, __unsafe_unretained id);
 static NSURL *h_rcm_stdURL(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id date) {
     NSURL *u = o_rcm_stdURL(self, _cmd, date);
     if (u && [u isFileURL]) {
         const char *p = [[u path] fileSystemRepresentation];
-        int fd = p ? open(p, O_WRONLY | O_CREAT, 0644) : -1;
-        int e = errno;
-        if (fd >= 0) close(fd);
-        vmlog(@"stdURL %@ -> precreate %s (%s errno=%d)", [u path], fd >= 0 ? "ok" : "FAIL", fd >= 0 ? "" : strerror(e), fd >= 0 ? 0 : e);
+        struct stat st;
+        int r = p ? stat(p, &st) : -1;
+        vmlog(@"stdURL %@ (exists=%d errno=%d)", [u path], r == 0, r == 0 ? 0 : errno);
     } else {
         vmlog(@"stdURL -> %@", u);
     }

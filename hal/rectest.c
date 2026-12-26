@@ -1061,8 +1061,24 @@ avw_try_writer(const char *who, id settings, const char *path, int precreate)
 		rlog("avw: [%s] AVAudioFormat initWithSettings: ok %s", who, text(format));
 	}
 	if (format != NULL) {
-		hint = ((id (*)(id, SEL))objc_msgSend)(format, sel("formatDescription"));
-		rlog("avw: [%s] formatDescription -> %p", who, (void *)hint);
+		// RCAssetWriter: fileFormat = initWithSettings:; processingFormat =
+		// initWithCommonFormat:Float32 sampleRate:fileFormat.sampleRate
+		// channels:fileFormat.channelCount interleaved:NO; sourceFormatHint is
+		// processingFormat.formatDescription (LPCM), NOT fileFormat's.
+		double sr = ((double (*)(id, SEL))objc_msgSend)(format, sel("sampleRate"));
+		unsigned long ch = ((unsigned long (*)(id, SEL))objc_msgSend)(format, sel("channelCount"));
+		id proc = ((id (*)(id, SEL, unsigned long, double, unsigned long, BOOL))objc_msgSend)(
+		    send((id)format_cls, "alloc"), sel("initWithCommonFormat:sampleRate:channels:interleaved:"), 1UL, sr, ch,
+		    NO);
+
+		if (proc != NULL) {
+			hint = ((id (*)(id, SEL))objc_msgSend)(proc, sel("formatDescription"));
+			rlog("avw: [%s] processingFormat Float32 sr=%.0f ch=%lu %s -> formatDescription %p", who, sr, ch,
+			    text(proc), (void *)hint);
+		} else {
+			hint = ((id (*)(id, SEL))objc_msgSend)(format, sel("formatDescription"));
+			rlog("avw: [%s] processingFormat nil; fallback formatDescription %p", who, (void *)hint);
+		}
 	}
 	input = ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)input_cls,
 	    sel("assetWriterInputWithMediaType:outputSettings:sourceFormatHint:"), (id)CFSTR("soun"), settings, hint);
