@@ -1,3 +1,12 @@
+# 下一次开工（刷新于 2026-12-26 21:29）
+
+## 最新（12-26 21:29）：**root24 实测：0159 生效（-17508 消失）但卡在 -12412/-11823（怀疑自己 precreate 钩子）→ 已提交 hal25（去 precreate + 修 avw 探针 hint），CI run #24 排队中 → 成功即建 root25 → round25 等 TWRP**
+- root24 实测（用户 21:19 前点 VoiceMemos 录音，logs\serial-root24.txt 17125 行 @21:19:50）：`vmhook: stdURL /var/mobile/Library/Recordings/19701231 161828.m4a -> precreate ok` → prepareToCaptureToCompositionAVURL ok → _newRecordingEngine ok → settings {AVEncoderQualityKey=96, AVFormatIDKey=1633772320, AVNumberOfChannelsKey=1, AVSampleRateKey=48000} → openAudioFile 报 **AVFoundationErrorDomain -11823 "Cannot Save" / NSOSStatusErrorDomain -12412**（-17508 不再出现 = 0159 sandbox 模拟生效）。推测 -12412 是因预建 0 字节文件已存在，AVAssetWriter startWriting 拒写（探针 writer2/precreate 也报 -12412）。
+- 已提交 hal25 **11bdb485c993faf1112cc9353b8dd37d04ddd661**（BASE 182842e0；blob vmhook.m 10579defe…, rectest.c be78a8ec…，21:26:06）：
+  - `hal/vmhook.m`：`h_rcm_stdURL` 去掉 open(O_CREAT) 预建，只 stat 打日志 `stdURL %@ (exists=%d errno=%d)`。
+  - `hal/rectest.c` `avw_try_writer`：sourceFormatHint 改用 processingFormat（initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate=fileFormat.sampleRate channels=fileFormat.channelCount interleaved:NO）的 formatDescription（原用 AAC fileFormat 的 → 探针 -12413；反汇编 RCAssetWriter 0x1b681ce78 证实如此）。
+- 等 CI：job **pwsh-b2c140ff6cd94677**（tools\wait-hal25.ps1 → logs\hal25-watch.log，run #24 id 51954197633 queued 21:27）；成功后 out 更新，立即 `wsl bash tools/wsl/putroot25-vm.sh` 建 root25（脚本 tools\wsl\hfsvm-putroot25.sh + putroot25-vm.sh 已写：root24 + 新 rectest/rectest_ent/libvmhook），产出 D:\hackios-images\ios16-root25.img；再启 tools\round25.ps1（等 TWRP → 刷 root25 → boot 最新 m2-m7b*（现 m7bq=k48）→ logs\serial-root25.txt）。
+- 预期 root25：avw 探针（无预建）writer startWriting 若成功 → 说明 precreate 是唯一元凶，用户点录音应通（看 `hakios: audio: the microphone is listened to` / `sweet mic: iOS records`）；若仍 -12412 或别错，继续排查（-12412 可能名 FileExists；另考虑 RCSAssetWriter/RCAssetWriter 需要 setAccessToken/composition 等）。
 # 下一次开工（刷新于 2026-12-26 20:48）
 
 ## 最新（12-26 20:48）：**0161 CI 成功并已出 k47/m2-m7bp.img；0162 已提交（2f6b2afd，run 51949794597 排队中）→ build-m7bq 自动构建中；round24 等待用户进 TWRP（root24 就绪）**
