@@ -1,3 +1,12 @@
+# 下一次开工（刷新于 2026-12-26 21:58）
+
+## 最新（12-26 21:58）：**hal25 CI 成功（run #24 artifact 17915745740），root25 已建好（md5 b6b241c9d0b7537cc5b53f907f48ed26），round25 job pwsh-2339566a22c44e50 正在等 TWRP adb；用户一进 TWRP 自动刷 root25 + boot 最新 m2-m7b*（m7bq=k48）+ 抓 logs\serial-root25.txt**
+- hal25 产物（research\artifacts\hal\out）：rectest 87,072 B md5 6BB4244488A979C037F4C304B9904CD0；rectest_ent 106,864 B md5 425C262E9D9EA8FB818D93CE11C3B779；libvmhook.dylib 108,480 B md5 9021708F65C1406F969B5679F2C88303；HakiosAudio 68416 B（未变）；Info.plist 未变。
+- 构建：`wsl -e bash -c "cd /root/work && bash .../tools/wsl/putroot25-vm.sh > /root/work/ios16/root25-vm.log 2>&1"` → EXIT=True；root25.img（/root/work/ios16/root25.img → D:\hackios-images\ios16-root25.img）md5 **b6b241c9d0b7537cc5b53f907f48ed26**；fsck OK；VoiceMemos 二进制 md5 9e797f57…（patched with libvmhook）；Recordings 目录仍在。
+- round25：tools\round25.ps1（get md5 动态计算；等 adb（TWRP）240 min；杀旧 capture-when-present；python tools\flash-resume.py D:\hackios-images\ios16-root25.img 0 logs\flash-root25.log；验 md5；reboot bootloader；boot 选最新 m2-m7bz…m7bn（现 m7bq）；capture-when-present -Name root25 -MaxSecs 2700 → logs\serial-root25.txt；log logs\round25.log）。job **pwsh-2339566a22c44e50**（输出重定向 logs\round25-watch-run.log；进程循环等 adb）。
+- 另已完成的前置（上一段 21:29）：hal25 已提交 11bdb485…；round25 脚本/notes 提交 733dbb33…；round24 job 已结束（21:45:13 DONE，serial-root24.txt 2,516,414 B）。root24 实测中 `SWEET Sandbox: issued SWEET.sbx.223.1..4 for com.apple.mediaserverd.read-write` 出现 4 次（前 4 次 issue 打印）→ 0159 生效；-12413/-12412 的报错对应 probe；web 证据（SO 15061033 等）"Cannot Save/-11823/-12412 = 输出路径已存在文件" → 预建钩子确实是元凶。
+- 手机当前状态：未连（root24 系统，iOS 运行，用户 21:19 前点过录音）；需要用户进 TWRP 才能继续。若用户进 TWRP（或 fastboot）时 round25 会自动开始；若手机在黑屏/别的状态，请用户：音量下+电源进 fastboot → 音量键选 recovery？或直接 `adb reboot recovery`（若已连）。
+- 预期 root25 日志看点：`avw: [root] processingFormat Float32 sr=48000 ch=1 ... formatDescription 0x...` → AVAssetWriter init ok → startWriting -> 1 → finishWriting... status 2 (completed) 等；随后用户点录音：无 `stdURL ... precreate ok`（改为 `stdURL /var/mobile/Library/Recordings/... (exists=0/1)`）；openAudioFile 应成功 → `_startRecordingWithController -> 1` → AVAudioEngine 起录 → HAL `hakios: audio: the microphone is listened to (/dev/hakios-mic: open)` / `sweet mic: iOS records (N)`；若仍 -12412 或 -12413，记录 userInfo 继续排查。注意 root25 的 rectest/rectest_ent 是 hal25 版（探针 hint 已修、vmhook 无预建）。
 # 下一次开工（刷新于 2026-12-26 21:29）
 
 ## 最新（12-26 21:29）：**root24 实测：0159 生效（-17508 消失）但卡在 -12412/-11823（怀疑自己 precreate 钩子）→ 已提交 hal25（去 precreate + 修 avw 探针 hint），CI run #24 排队中 → 成功即建 root25 → round25 等 TWRP**
