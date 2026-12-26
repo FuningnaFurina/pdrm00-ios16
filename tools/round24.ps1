@@ -44,8 +44,11 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep 2
 }
 Say ("fastboot: " + ($f -join ' | '))
+# prefer newest kernel: m7bq (k48 = 0159+0160+0161+0162) > m7bp (k47) > m7bo (k46) > m7bn (k45 = 0159)
 $bootImg = 'port\pdrm00\shim\m2-m7bn.img'
 if (Test-Path 'port\pdrm00\shim\m2-m7bo.img') { $bootImg = 'port\pdrm00\shim\m2-m7bo.img' }
+if (Test-Path 'port\pdrm00\shim\m2-m7bp.img') { $bootImg = 'port\pdrm00\shim\m2-m7bp.img' }
+if (Test-Path 'port\pdrm00\shim\m2-m7bq.img') { $bootImg = 'port\pdrm00\shim\m2-m7bq.img' }
 Say ("boot image: " + $bootImg)
 $ErrorActionPreference = 'Continue'
 & $fb boot $bootImg 2>&1 | ForEach-Object { Say $_ }
