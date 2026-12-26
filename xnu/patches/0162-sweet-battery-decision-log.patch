@@ -1,0 +1,55 @@
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -106,6 +106,32 @@
+ 	}
+ }
+ 
++/* 0162: one-line decision input for charging display checks (logging only;
++ * reuses values already read in poll()/pollPm8150b(); no extra PMIC access). */
++static void
++sweet_battery_decision_log(const char *tag, uint8_t usb, uint8_t dcin,
++    uint8_t path, uint8_t charger, uint8_t error, uint8_t temperature,
++    unsigned state, bool capable, bool charging, bool full, int ma,
++    bool currentValid, unsigned percent, unsigned mv)
++{
++	static bool have;
++	static unsigned key;
++	unsigned now = ((unsigned)usb & 0x9fu) | ((unsigned)dcin & 0x10u) |
++	    (((unsigned)path & 0x59u) << 8) | (((unsigned)charger & 7u) << 16) |
++	    (((unsigned)error & 2u) << 19) | (((unsigned)temperature & 0xcu) << 19) |
++	    ((unsigned)capable << 24) | ((unsigned)charging << 25) |
++	    ((unsigned)full << 26);
++	if (have && now == key) {
++		return;
++	}
++	have = true;
++	key = now;
++	IOLog("SWEET BATTERY 0162: %s usb=%#x dcin=%#x path=%#x charger=%#x error=%#x temp=%#x state=%u capable=%d charging=%d full=%d curValid=%d ma=%d percent=%u mv=%u\n",
++	    tag, usb, dcin, path, charger, error, temperature, state,
++	    capable ? 1 : 0, charging ? 1 : 0, full ? 1 : 0,
++	    currentValid ? 1 : 0, ma, percent, mv);
++}
++
+ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+@@ -280,6 +306,9 @@
+ 	}
+ 	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
++	sweet_battery_decision_log("pm6150", usb, 0, path, charger, error,
++	    temperature, state, capable, charging, full, ma, currentValid,
++	    full ? 100 : estimatePercent(mv), mv);
+ }
+ 
+ void
+@@ -355,6 +384,9 @@
+ 		percent = 100;
+ 	}
+ 	publish(percent, mv, ma, external, capable, charging, full, true, currentValid);
++	sweet_battery_decision_log("pm8150b", usb, dcin, path, charger, error,
++	    temperature, state, capable, charging, full, ma, currentValid,
++	    percent, mv);
+ }
+ 
+ void
