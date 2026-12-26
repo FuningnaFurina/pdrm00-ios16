@@ -1,0 +1,103 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -25,6 +25,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
+ #include <kern/startup.h>
++#include <libkern/libkern.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
+@@ -285,6 +286,77 @@
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++/*
++ * Sandbox extensions. CoreMedia registers a directory with the sandbox before
++ * AVAssetWriter creates a file: it issues an extension
++ * ("com.apple.mediaserverd.read" or ".read-write") for the path and then
++ * consumes the returned token. With issue returning ENOENT, startWriting
++ * fails with OSStatus -17508. Hand out tokens for the classes CoreMedia uses
++ * and consume only tokens issued here.
++ */
++#define SWEET_SANDBOX_TOKEN_PREFIX "SWEET.sbx."
++
++static uint64_t sweet_sandbox_token_seq;
++
++static int
++sweet_sandbox_extension_issue(struct proc *p, user_addr_t arg)
++{
++	uint64_t args[7];
++	char classname[64];
++	char token[64];
++	size_t done;
++
++	if (copyin(arg, args, sizeof(args)) != 0) {
++		return EFAULT;
++	}
++	if (copyinstr((user_addr_t)args[0], classname, sizeof(classname), &done) != 0) {
++		return EFAULT;
++	}
++	if (strncmp(classname, "com.apple.mediaserverd.", 23) != 0) {
++		return ENOENT;
++	}
++	if (args[4] == 0) {
++		return EFAULT;
++	}
++	snprintf(token, sizeof(token), "%s%d.%llu", SWEET_SANDBOX_TOKEN_PREFIX,
++	    proc_pid(p), (unsigned long long)++sweet_sandbox_token_seq);
++	if (copyout(token, (user_addr_t)args[4], strlen(token) + 1) != 0) {
++		return EFAULT;
++	}
++	if (sweet_sandbox_token_seq <= 4) {
++		printf("SWEET Sandbox: issued %s for %s\n", token, classname);
++	}
++	return 0;
++}
++
++static int
++sweet_sandbox_extension_consume(struct proc *p __unused, user_addr_t arg)
++{
++	uint64_t args[3];
++	char token[64];
++	size_t done;
++	uint64_t handle;
++
++	if (copyin(arg, args, sizeof(args)) != 0) {
++		return EFAULT;
++	}
++	if (copyinstr((user_addr_t)args[0], token, sizeof(token), &done) != 0) {
++		return EFAULT;
++	}
++	if (strncmp(token, SWEET_SANDBOX_TOKEN_PREFIX,
++	    sizeof(SWEET_SANDBOX_TOKEN_PREFIX) - 1) != 0) {
++		return ENOENT;
++	}
++	if (args[2] == 0) {
++		return EFAULT;
++	}
++	handle = sweet_sandbox_token_seq;
++	if (copyout(&handle, (user_addr_t)args[2], sizeof(handle)) != 0) {
++		return EFAULT;
++	}
++	return 0;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ {
+@@ -296,10 +368,12 @@
+ 	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
++	case 5:         /* extension issue */
++		return sweet_sandbox_extension_issue(p, arg);
++	case 6:         /* extension consume */
++		return sweet_sandbox_extension_consume(p, arg);
+ 	default:
+ 		return 0;
+ 	}
