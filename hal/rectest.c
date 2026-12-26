@@ -887,6 +887,289 @@ vmm_attempt(int number)
 	return engine_ok;
 }
 
+/* ---- what voicememod's -[RCSSavedRecordingService openAudioFile:settings:metadata:error:] writes with ----------
+ * VoiceMemos asks the daemon for an AAC .m4a; the daemon builds RCSAssetWriter (an RCAssetWriter, an AVAssetWriter
+ * subclass) out of AVAudioFormat/AVAssetWriterInput and fails with NSURLErrorDomain -1100 under
+ * NSOSStatusErrorDomain -17508.  This repeats the same constructions with the exact settings dictionary (including
+ * the odd AVEncoderQualityKey) and logs NSError at every step, as root and as mobile (501), to find which call
+ * returns -17508 and whether it is a credentials problem.  */
+
+static void
+avw_error(const char *what, id error)
+{
+	if (error == NULL) {
+		rlog("avw: %s: (no NSError)", what);
+		return;
+	}
+	{
+		long code = ((long (*)(id, SEL))objc_msgSend)(error, sel("code"));
+		id domain = send(error, "domain");
+		id desc = send(error, "localizedDescription");
+
+		rlog("avw: %s: %s (domain %s, code %ld)", what, text(desc), text(domain), code);
+		rlog("avw: %s userInfo: %s", what, text(send(error, "userInfo")));
+	}
+}
+
+static void
+avw_stat(const char *what, const char *path)
+{
+	struct stat st;
+
+	if (stat(path, &st) == 0) {
+		rlog("avw: %s: %s: mode %o owner %u:%u size %lld", what, path, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid,
+		    (unsigned)st.st_gid, (long long)st.st_size);
+	} else {
+		rlog("avw: %s: %s: %s", what, path, strerror(errno));
+	}
+}
+
+static id
+avw_settings(void)
+{
+	static const char *key_names[4] = {
+		"AVFormatIDKey", "AVSampleRateKey", "AVNumberOfChannelsKey", "AVEncoderQualityKey",
+	};
+	int numbers[4];
+	CFNumberRef values[4];
+	const void *keys[4];
+	int i;
+	id settings;
+
+	numbers[0] = 1633772320;	/* 'aac ' */
+	numbers[1] = 48000;
+	numbers[2] = 1;
+	numbers[3] = 96;
+	for (i = 0; i < 4; i++) {
+		keys[i] = CFSTR("?");
+		values[i] = CFNumberCreate(NULL, kCFNumberIntType, &numbers[i]);
+	}
+	keys[0] = CFSTR("AVFormatIDKey");
+	keys[1] = CFSTR("AVSampleRateKey");
+	keys[2] = CFSTR("AVNumberOfChannelsKey");
+	keys[3] = CFSTR("AVEncoderQualityKey");
+	(void)key_names;
+	settings = (id)CFDictionaryCreate(NULL, keys, (const void **)values, 4, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	for (i = 0; i < 4; i++) {
+		CFRelease(values[i]);
+	}
+	return settings;
+}
+
+static id
+avw_url(const char *path)
+{
+	return (id)CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+}
+
+static void
+avw_try_audiofile(const char *who, id settings, const char *path)
+{
+	Class cls = objc_getClass("AVAudioFile");
+	id url, file, error = NULL;
+
+	unlink(path);
+	url = avw_url(path);
+	if (cls == NULL || url == NULL) {
+		rlog("avw: [%s] AVAudioFile class %p url %p", who, (void *)cls, (void *)url);
+		return;
+	}
+	file = ((id (*)(id, SEL, id, id, id *))objc_msgSend)(send((id)cls, "alloc"), sel("initForWriting:settings:error:"), url,
+	    settings, &error);
+	if (file == NULL) {
+		avw_error("AVAudioFile initForWriting", error);
+	} else {
+		rlog("avw: [%s] AVAudioFile initForWriting: ok %s (fileFormat %s, processingFormat %s)", who, text(file),
+		    text(send(file, "fileFormat")), text(send(file, "processingFormat")));
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(file, sel("respondsToSelector:"), sel("close"))) {
+			((void (*)(id, SEL))objc_msgSend)(file, sel("close"));
+		}
+		avw_stat(who, path);
+	}
+}
+
+static void
+avw_try_writer(const char *who, id settings, const char *path)
+{
+	typedef struct {
+		long long value;
+		int timescale;
+		unsigned int flags;
+		long long epoch;
+	} rectime;
+	static volatile int finish_done;
+	Class writer_cls = objc_getClass("AVAssetWriter");
+	Class format_cls = objc_getClass("AVAudioFormat");
+	Class input_cls = objc_getClass("AVAssetWriterInput");
+	rectime half_second = {2, 1, 1, 0}, zero = {0, 1, 1, 0};
+	id url, writer = NULL, format = NULL, hint = NULL, input = NULL, error = NULL;
+	BOOL ok, have_input = false;
+	int waited;
+
+	unlink(path);
+	url = avw_url(path);
+	rlog("avw: [%s] writer classes %p %p %p url %p", who, (void *)writer_cls, (void *)format_cls, (void *)input_cls,
+	    (void *)url);
+	if (writer_cls == NULL || url == NULL) {
+		return;
+	}
+	writer = ((id (*)(id, SEL, id, id, id *))objc_msgSend)(send((id)writer_cls, "alloc"), sel("initWithURL:fileType:error:"),
+	    url, (id)CFSTR("com.apple.m4a-audio"), &error);
+	if (writer == NULL) {
+		avw_error("AVAssetWriter init", error);
+		return;
+	}
+	rlog("avw: [%s] AVAssetWriter init: ok %s", who, text(writer));
+	format = ((id (*)(id, SEL, id))objc_msgSend)(send((id)format_cls, "alloc"), sel("initWithSettings:"), settings);
+	if (format == NULL) {
+		format = ((id (*)(id, SEL, unsigned long, double, unsigned long, BOOL))objc_msgSend)(
+		    send((id)format_cls, "alloc"), sel("initWithCommonFormat:sampleRate:channels:interleaved:"), 1UL, 48000.0, 1UL,
+		    YES);
+		rlog("avw: [%s] initWithSettings: nil; initWithCommonFormat Float32 -> %p", who, (void *)format);
+	} else {
+		rlog("avw: [%s] AVAudioFormat initWithSettings: ok %s", who, text(format));
+	}
+	if (format != NULL) {
+		hint = ((id (*)(id, SEL))objc_msgSend)(format, sel("formatDescription"));
+		rlog("avw: [%s] formatDescription -> %p", who, (void *)hint);
+	}
+	input = ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)input_cls,
+	    sel("assetWriterInputWithMediaType:outputSettings:sourceFormatHint:"), (id)CFSTR("soun"), settings, hint);
+	rlog("avw: [%s] AVAssetWriterInput assetWriterInputWithMediaType:soun outputSettings:settings sourceFormatHint: -> %p",
+	    who, (void *)input);
+	if (input == NULL) {
+		input = ((id (*)(id, SEL, id, id))objc_msgSend)((id)input_cls,
+		    sel("assetWriterInputWithMediaType:outputSettings:"), (id)CFSTR("soun"), settings);
+		rlog("avw: [%s] AVAssetWriterInput (no hint) -> %p", who, (void *)input);
+	}
+	if (input != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(input, sel("setExpectsMediaDataInRealTime:"), YES);
+		ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(writer, sel("canAddInput:"), input);
+		rlog("avw: [%s] canAddInput: %d", who, (int)ok);
+		if (ok) {
+			((void (*)(id, SEL, id))objc_msgSend)(writer, sel("addInput:"), input);
+			have_input = true;
+		}
+	}
+	((void (*)(id, SEL, rectime))objc_msgSend)(writer, sel("setMovieFragmentInterval:"), half_second);
+	if (have_input) {
+		ok = ((BOOL (*)(id, SEL))objc_msgSend)(writer, sel("startWriting"));
+		rlog("avw: [%s] startWriting -> %d", who, (int)ok);
+		if (ok) {
+			((void (*)(id, SEL, rectime))objc_msgSend)(writer, sel("startSessionAtSourceTime:"), zero);
+			finish_done = 0;
+			((void (*)(id, SEL, void (^)(void)))objc_msgSend)(writer, sel("finishWritingWithCompletionHandler:"), ^{
+				finish_done = 1;
+			});
+			for (waited = 0; waited < 50 && !finish_done; waited++) {
+				usleep(100000);
+			}
+			rlog("avw: [%s] finishWritingWithCompletionHandler: answered %d", who, (int)finish_done);
+		}
+	}
+	{
+		long status = ((long (*)(id, SEL))objc_msgSend)(writer, sel("status"));
+
+		rlog("avw: [%s] writer status %ld (%s)", who, status,
+		    status == 1 ? "writing" : status == 2 ? "completed" : status == 3 ? "failed" : status == 4 ? "cancelled" :
+		    "unknown");
+	}
+	error = send(writer, "error");
+	avw_error("writer error", error);
+	avw_stat(who, path);
+}
+
+static void
+avw_try_recorder_aac(const char *who, id settings, const char *path)
+{
+	Class cls = objc_getClass("AVAudioRecorder");
+	Class sess_cls = objc_getClass("AVAudioSession");
+	id session = NULL, url, recorder, error = NULL, category;
+	BOOL ok;
+
+	unlink(path);
+	url = avw_url(path);
+	if (cls == NULL || url == NULL) {
+		return;
+	}
+	if (sess_cls != NULL) {
+		session = send((id)sess_cls, "sharedInstance");
+	}
+	if (session != NULL) {
+		category = constant(avfaudio_path, "AVAudioSessionCategoryPlayAndRecord");
+		error = NULL;
+		ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel("setCategory:error:"), category, &error);
+		rlog("avw: [%s] session setCategory: %d%s%s", who, (int)ok, ok ? "" : " ", ok ? "" : text(error));
+		error = NULL;
+		ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setActive:error:"), YES, &error);
+		rlog("avw: [%s] session setActive: %d%s%s", who, (int)ok, ok ? "" : " ", ok ? "" : text(error));
+	}
+	recorder = ((id (*)(id, SEL, id, id, id *))objc_msgSend)(send((id)cls, "alloc"), sel("initWithURL:settings:error:"), url,
+	    settings, &error);
+	if (recorder == NULL) {
+		avw_error("AVAudioRecorder initWithURL", error);
+	} else {
+		ok = ((BOOL (*)(id, SEL))objc_msgSend)(recorder, sel("prepareToRecord"));
+		rlog("avw: [%s] recorder prepareToRecord: %d", who, (int)ok);
+		ok = ((BOOL (*)(id, SEL, double))objc_msgSend)(recorder, sel("recordForDuration:"), 1.0);
+		rlog("avw: [%s] recorder recordForDuration 1.0: %d", who, (int)ok);
+		if (ok) {
+			usleep(1500000);
+			rlog("avw: [%s] recorder isRecording: %d", who,
+			    (int)((BOOL (*)(id, SEL))objc_msgSend)(recorder, sel("isRecording")));
+			((void (*)(id, SEL))objc_msgSend)(recorder, sel("stop"));
+			usleep(200000);
+			avw_stat(who, path);
+		}
+	}
+	if (session != NULL) {
+		((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel("setActive:error:"), NO, (id *)0);
+	}
+}
+
+static void
+avw_pass(const char *who)
+{
+	id settings = avw_settings();
+	char file_path[256], writer_path[256], rec_path[256];
+
+	snprintf(file_path, sizeof(file_path), "/private/var/mobile/Library/Recordings/avw-%s-file.m4a", who);
+	snprintf(writer_path, sizeof(writer_path), "/private/var/mobile/Library/Recordings/avw-%s-writer.m4a", who);
+	snprintf(rec_path, sizeof(rec_path), "/private/var/mobile/Library/Recordings/avw-%s-rec.m4a", who);
+	rlog("avw: === [%s] uid %u gid %u settings %s", who, (unsigned)getuid(), (unsigned)getgid(), text(settings));
+	avw_stat(who, "/private/var/mobile/Library/Recordings");
+	avw_stat(who, "/private/var/mobile/Containers/Data/Application/77BFAD89-6C78-4531-9250-57494D9A9C49/Library/Recordings");
+	avw_stat(who, "/private/var/mobile/Containers/Shared/AppGroup/01C9595C-00E3-4E99-A810-82FAA1F8C998/Library/Recordings");
+	avw_try_audiofile(who, settings, file_path);
+	avw_try_writer(who, settings, writer_path);
+	avw_try_recorder_aac(who, settings, rec_path);
+	CFRelease(settings);
+}
+
+static bool
+avw_attempt(int number)
+{
+	struct stat st;
+
+	rlog("avw: attempt %d", number);
+	if (number == 1) {
+		vm_probe();
+	}
+	avw_pass("root");
+	if (stat("/dev/console", &st) == 0) {
+		rlog("avw: /dev/console mode %o owner %u:%u", (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid, (unsigned)st.st_gid);
+	}
+	if (chmod("/dev/console", 0666) != 0) {
+		rlog("avw: chmod /dev/console: %s", strerror(errno));
+	}
+	if (setgid(501) != 0 || setuid(501) != 0) {
+		rlog("avw: setuid(501): %s", strerror(errno));
+	}
+	avw_pass("mobile");
+	return false;
+}
+
 static bool
 record_attempt(int number)
 {
@@ -902,6 +1185,9 @@ record_attempt(int number)
 	}
 	if (strcmp(test_mode, "vmm") == 0) {
 		return vmm_attempt(number);
+	}
+	if (strcmp(test_mode, "avw") == 0) {
+		return avw_attempt(number);
 	}
 	session = send((id)objc_getClass("AVAudioSession"), "sharedInstance");
 	if (session == NULL) {
