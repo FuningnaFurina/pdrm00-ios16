@@ -982,6 +982,27 @@ avw_try_audiofile(const char *who, id settings, const char *path)
 	} else {
 		rlog("avw: [%s] AVAudioFile initForWriting: ok %s (fileFormat %s, processingFormat %s)", who, text(file),
 		    text(send(file, "fileFormat")), text(send(file, "processingFormat")));
+		{
+			Class pcm_cls = objc_getClass("AVAudioPCMBuffer");
+
+			if (pcm_cls != NULL) {
+				id buffer = ((id (*)(id, SEL, id, unsigned long))objc_msgSend)(send((id)pcm_cls, "alloc"),
+				    sel("initWithPCMFormat:frameCapacity:"), send(file, "processingFormat"), 4800UL);
+
+				if (buffer != NULL) {
+					id werror = NULL;
+					BOOL wrote;
+
+					((void (*)(id, SEL, unsigned long))objc_msgSend)(buffer, sel("setFrameLength:"), 4800UL);
+					wrote = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(file, sel("writeFromBuffer:error:"),
+					    buffer, &werror);
+					rlog("avw: [%s] AVAudioFile writeFromBuffer: -> %d", who, (int)wrote);
+					if (!wrote || werror != NULL) {
+						avw_error("AVAudioFile writeFromBuffer", werror);
+					}
+				}
+			}
+		}
 		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(file, sel("respondsToSelector:"), sel("close"))) {
 			((void (*)(id, SEL))objc_msgSend)(file, sel("close"));
 		}
@@ -990,7 +1011,7 @@ avw_try_audiofile(const char *who, id settings, const char *path)
 }
 
 static void
-avw_try_writer(const char *who, id settings, const char *path)
+avw_try_writer(const char *who, id settings, const char *path, int precreate)
 {
 	typedef struct {
 		long long value;
@@ -1008,6 +1029,14 @@ avw_try_writer(const char *who, id settings, const char *path)
 	int waited;
 
 	unlink(path);
+	if (precreate) {
+		int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		rlog("avw: [%s] precreate %s -> fd %d %s", who, path, fd, fd < 0 ? strerror(errno) : "");
+	}
 	url = avw_url(path);
 	rlog("avw: [%s] writer classes %p %p %p url %p", who, (void *)writer_cls, (void *)format_cls, (void *)input_cls,
 	    (void *)url);
@@ -1021,6 +1050,7 @@ avw_try_writer(const char *who, id settings, const char *path)
 		return;
 	}
 	rlog("avw: [%s] AVAssetWriter init: ok %s", who, text(writer));
+	avw_stat(who, path);
 	format = ((id (*)(id, SEL, id))objc_msgSend)(send((id)format_cls, "alloc"), sel("initWithSettings:"), settings);
 	if (format == NULL) {
 		format = ((id (*)(id, SEL, unsigned long, double, unsigned long, BOOL))objc_msgSend)(
@@ -1132,17 +1162,19 @@ static void
 avw_pass(const char *who)
 {
 	id settings = avw_settings();
-	char file_path[256], writer_path[256], rec_path[256];
+	char file_path[256], writer_path[256], writer2_path[256], rec_path[256];
 
 	snprintf(file_path, sizeof(file_path), "/private/var/mobile/Library/Recordings/avw-%s-file.m4a", who);
 	snprintf(writer_path, sizeof(writer_path), "/private/var/mobile/Library/Recordings/avw-%s-writer.m4a", who);
+	snprintf(writer2_path, sizeof(writer2_path), "/private/var/mobile/Library/Recordings/avw-%s-writer2.m4a", who);
 	snprintf(rec_path, sizeof(rec_path), "/private/var/mobile/Library/Recordings/avw-%s-rec.m4a", who);
 	rlog("avw: === [%s] uid %u gid %u settings %s", who, (unsigned)getuid(), (unsigned)getgid(), text(settings));
 	avw_stat(who, "/private/var/mobile/Library/Recordings");
 	avw_stat(who, "/private/var/mobile/Containers/Data/Application/77BFAD89-6C78-4531-9250-57494D9A9C49/Library/Recordings");
 	avw_stat(who, "/private/var/mobile/Containers/Shared/AppGroup/01C9595C-00E3-4E99-A810-82FAA1F8C998/Library/Recordings");
 	avw_try_audiofile(who, settings, file_path);
-	avw_try_writer(who, settings, writer_path);
+	avw_try_writer(who, settings, writer_path, 0);
+	avw_try_writer(who, settings, writer2_path, 1);
 	avw_try_recorder_aac(who, settings, rec_path);
 	CFRelease(settings);
 }
