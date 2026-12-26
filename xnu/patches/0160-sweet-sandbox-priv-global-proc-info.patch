@@ -1,0 +1,12 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -400,6 +400,8 @@
+ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+-	if (priv == PRIV_WORK_INTERVAL) {
++	/* PRIV_GLOBAL_PROC_INFO: mediaserverd (mobile) asks about other users'
++	 * processes (root-owned audio clients); the real sandbox allows it. */
++	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO) {
+ 		return 0;
+ 	}
