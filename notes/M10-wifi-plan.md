@@ -16,7 +16,7 @@
   - SMMU：`cnss_pci_iommu_group`，iommu-dma-addr-pool `0xa0000000 0x10000000`、fastmap/coherent
 - **现成成功先例（已核实）**：**HakiOS-apollo**（`enesuzun2002/hakios-apollo` 分支 `apollo`，已归档转发到 Pistachio-Project/UniXNU）；README「What works」明确 **Wi-Fi: Settings lists networks and joins them**。原理：Linux 上游 `ath11k`（7.0.14，未改）跑在 FreeBSD 15.1 LinuxKPI 头 + HakiOS 自写 `wifi/lx` 适配层 + 设备 PCIe/QRTR/QMI 驱动 + apple80211/sta 胶水。
 - 我要做的：把这套从 apollo 搬到 **sweet xnu（iOS 16.5，PDRM00）**；最大工作量：① LinuxKPI + ath11k 引入与编译（脚本现成，改前缀/路径）；② apollo PCIe 上电/RC 初始化改 PDRM00 DTS 值；③ 接线（RPMh/时钟/GPIO/IOMMU 中断）；④ apple80211/wifid 与 rootfs 固件。
-- 固件：本机已有 `amss20.bin`（→部署名 `amss.bin`）、`m3.bin`、已补 `board-2.bin`（sha256 4aa9f0fe… 与 apollo 清单一致）；**仍缺 `bd_j3s.elf`、`regdb.bin`**（原机 `/vendor/firmware_mnt/image/qca6390/`）。apollo firmware.sh 把固件放在 rootfs **`/fw/`** 根：`/fw/amss.bin /fw/m3.bin /fw/board-2.bin /fw/regdb.bin /fw/bd_j3s.elf`（+ 可选 `/fw/network` 两行 SSID/密码；mac 用 boot-arg `wifi_mac=`）。
+- 固件（12-27 18:38 更新：全部齐了，见 `research/fw-pdrm00/SOURCE-cos13.md` / `notes/M10-firmware-source.md`）：从 `D:\刷机\PDRM00domestic_11_13.1.0.199CN01_2025062910090000.zip`（ColorOS 13）解出：`modem.img` qca6390/ → `amss20.bin`（4,372,624 B sha 6397b0d0…，新版，部署名 amss.bin）、`m3.bin`（sha ffde7562…）、`bdwlan.elf`（57,932 B sha 7fdb…）+ `bdwlan.e01..e1a`/`e25` + `Data.msc`；`odm.img` etc/wifi/ → **`regdb.bin`（19,348 B sha f9bc516a…）**、`bdwlan.elf`（57,908 B sha b71205…）、`bdwlanu.elf`；`board-2.bin`（linux-firmware sha 4aa9f0fe…）。**PDRM00 没有 `bd_j3s.elf`（那是小米 10T/apollo 的板文件名），本机板文件命名 = `bdwlan.elf` + `bdwlan.eXX`**。同时得到蓝牙 `bt/htbtfw20.tlv`（sha e4d3d107…）/`htnv20.bin`（sha ad187a1d…）与振动 `haptic/aw8697_haptic.bin`（5,765 B sha 7b2b4df4…）、`awinic_haptic_params.bin`、`awinic_haptic_gun_params.bin`、`tfa98xx.cnt` 等。旧 amss20/m3 已挪 `wifi/old-superseded/`。apollo 把固件放 rootfs **`/fw/`** 根：`/fw/amss.bin /fw/m3.bin /fw/board-2.bin /fw/regdb.bin /fw/bd_j3s.elf`；我们对应 `/fw/{amss.bin,m3.bin,board-2.bin,regdb.bin,bdwlan.elf}`（+ `bdwlan.eXX`/`bdwlanu.elf` 备用），wlfw 里文件名要改成 bdwlan.elf/regdb.bin（+ 可选 `/fw/network` 两行 SSID/密码；mac 用 boot-arg `wifi_mac=`）。
 
 ## 1. 参考材料（WSL 路径）
 
@@ -48,8 +48,8 @@
 ### W0 固件与路径（半天，部分已做）
 - [x] `research/fw-pdrm00/wifi/board-2.bin`（231,980 B，sha256 `4aa9f0fe15e9e2b6f9bb13b7187ed8ce035d9d46fb65fac5d5eba2c4e7edc091`，linux-firmware）——已下载。
 - [x] `amss20.bin`（4,323,472 B，sha256 46c760fb…）→ 部署名 `amss.bin`；`m3.bin`（266,684 B，sha256 c8fd9f3b…）。
-- [ ] **`bd_j3s.elf`、`regdb.bin`**：本机 `research/fw-pdrm00/wifi/` 没有。来源：`/vendor/firmware_mnt/image/qca6390/`。TWRP 下能挂 `modem` 分区（vfat，`/dev/block/by-name/modem` → `/tmp/pull-fwmnt/image`），但其中只有 `amss20.bin`、`m3.bin`、adsp.* 等 44 个候选（见 `research/fw-pdrm00/pull-log.txt`），没有 bd_j3s/regdb；`vendor` 在 super 内动态分区（TWRP 无 by-name/vendor，挂载失败）。
-  - 后续办法：a) TWRP 下 `ls /tmp/pull-fwmnt/image/qca6390 2>/dev/null`、find 全盘名 bd_j3s*（modem 分区可能有子目录）；b) 用 `lpdump`/`lpunpack`/dd 提取 super 里的 `vendor`（或 `vendor_b`）镜像再解出 `firmware_mnt/image/qca6390/*`；c) OPPO 官方 OTA 全量包解包。
+- [x] **板文件与 `regdb.bin`**：12-27 已从 ColorOS 13 官方全量包解出（`modem.img` 的 `image/qca6390/bdwlan.elf`+`bdwlan.eXX`；`odm.img` 的 `etc/wifi/regdb.bin`、`bdwlan.elf`、`bdwlanu.elf`）。PDRM00 **无** `bd_j3s.elf`（apollo 命名），wlfw/lx 层硬编码的 `bd_j3s.elf`/`regdb_xiaomi.bin` 需改为 `bdwlan.elf`/`regdb.bin`；`amss20.bin`/`m3.bin` 换为 ColorOS 13 新版（旧版留档）。
+- [x] 蓝牙固件（`bt/htbtfw20.tlv`、`htnv20.bin`）与振动固件（`haptic/aw8697_haptic.bin` 等）、`tfa98xx.cnt` 同步从该包解出。`W0` 只剩 rootfs `/fw` 注入方式待做。
 - [ ] 决定 rootfs 注入方式：把 `/fw/amss.bin`、`m3.bin`、`board-2.bin`、`regdb.bin`、`bd_j3s.elf` 放进 root 镜像（同 root26 的 `root/*stage*` 流程/QEMU HFS+ 注入，参考 `tools/wsl/hfsvm-putroot27.sh` 向 `/fw` 写文件；先确认现有镜像里 `/fw` 是否已有 adsp 等文件）。
 - [ ] （可选）`/fw/network`（SSID/密码）或 `fw-wifi/wifi_mac`：apollo 从 `adb shell dumpsys wifi | grep wifi_sta_factory_mac_address` 获取；我们可在 Android 里用同样命令获取后写 boot-arg `wifi_mac=`（不写进镜像）。
 
@@ -91,13 +91,13 @@
 
 | 项 | 状态 |
 |---|---|
-| amss20.bin→amss.bin | ✅ research/fw-pdrm00/wifi（4,323,472 B） |
-| m3.bin | ✅（266,684 B） |
+| amss20.bin→amss.bin | ✅ research/fw-pdrm00/wifi（4,372,624 B，ColorOS 13 版 sha 6397b0d0…；旧版在 old-superseded/） |
+| m3.bin | ✅（266,684 B sha ffde7562…） |
 | board-2.bin | ✅ 已下载 231,980 B sha 4aa9f0fe… |
-| bd_j3s.elf / regdb.bin | ❌ 需从手机 vendor（或 OTA 包）提取 |
+| 板文件 / regdb.bin | ✅ `wifi/bdwlan.elf`+`bdwlan.e01..e1a`/`e25`（modem）与 `wifi/odm/{regdb.bin,bdwlan.elf,bdwlanu.elf}`（odm）；**无 bd_j3s.elf 命名** |
 | /fw 注入 | ⬜ 待做（root26 阶段先确认现有 /fw） |
 | network（可选） | ⬜ 需用户 Android 侧 dumpsys wifi 或用户给 SSID/密码（不入库） |
-| bt 分区镜像、aw8697_haptic.bin | ⬜ 后续蓝牙/振动用（本次不阻塞 WiFi） |
+| bt 固件、aw8697_haptic.bin | ✅ 已从 ColorOS 13 包解出：`research/fw-pdrm00/bt/`、`research/fw-pdrm00/haptic/` |
 | 内核树新增文件 | ⬜ 按 W2/W3 |
 | CI/产物 | ⬜ 离线编 ath11k-sweet.o 后入库方案待定 |
 
