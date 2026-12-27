@@ -1,3 +1,15 @@
+# 下一次开工（刷新于 2026-12-27 13:32）
+
+## 最新（12-27 13:32）：root27 已刷（等结果）——验证慢启动根因候选：预建 mobilegestaltcache 容器
+- 背景（12-27 凌晨）：lsd 卡在 MI 注册路径的 libMobileGestalt 等待；WebKit bug 214650/214881 证实 MG 缓存重建在 IOKit busy 时会等超时造成 hang；root25（及启动后读回的 post-root26）都没有 `systemgroup.com.apple.mobilegestaltcache` 容器（/var/db/lsd 空，全盘无 mobilegestalt 缓存）。
+- 12-27 13:00：用户问「开机慢不是正常的吗」；答：此前是未证实猜测，现有栈+固定 ~13.6–14.4 min+缺容器证据，按可定位超时继续查；用户进 TWRP（m29282）。
+- TWRP 内用分块 dump（tools\dump-sda11.ps1：512 MiB × 32，adb shell dd→/tmp/chunk.bin → adb pull → append；exec-out 全量会 ~513MB 卡死）生成 `D:\hackios-images\post-root26.img`（17,179,869,184 B）：启动完成后仍无 mobilegestaltcache 容器，/private/var/db/lsd 仍空，mobile/Library/Caches 无 MobileGestalt.plist（但有其他缓存）→ MG 缓存从未写出。SystemGroup 多一个新 UUID B127357D-6F28-44ED-9096-73A265D5F109（11 UUID + 6 systemgroup.*）。
+- 容器模板（hfsvm-inspect-sg.sh / hfsvm-inspect-tpl.sh 从 root25.img 只读提取）：SystemGroup 顶层 0:0 755；子容器 `.com.apple.mobile_container_manager.metadata.plist` 0:0 644 402 B → {MCMMetadataIdentifier, MCMMetadataInfo:{com.apple.MobileInstallation.ContentProtectionClass:-1}, MCMMetadataVersion:6, MCMMetadataContentClass:13, MCMMetadataSchemaVersion:1, MCMMetadataActiveDPClass:-1, MCMMetadataUUID:<uuid>}；Library、Library/Caches 建为 501:501 755。
+- **root27** = root25.img + overlay（tools\wsl\hfsvm-putroot27.sh + putroot27-vm.sh）：预建 `private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/{.metadata.plist, Library/Caches}`。构建 OK（tar extracted；stat 4 0:0 drwxr-xr-x / 402 0:0 -rw-r--r-- / 3 501:501 drwxr-xr-x；fsck OK）。`D:\hackios-images\ios16-root27.img` 17,179,869,184 B md5 `a879426cd40e64a82eb955049b14f51b`（13:26 写入）。
+- round27（13:31 开始，后台 job pwsh-89713c3f85c441dc，日志 logs\round27.log / logs\round27-run.log）：TWRP 等待→杀旧 capture→flash-resume root27→设备 md5 验→adb reboot bootloader→`fastboot boot` 最新 m2-m7b*（m7bs = k49+0163，含 sweetsample 采样：SpringBoard,backboardd,lsd,installd,containermanagerd）→capture-when-present -Name root27 -MaxSecs 2700。
+- **判据**：serial-root27.txt 里 `SWEET FB: display on` 是否比之前 ~14 min 早很多（若 1–3 min 内即亮 → 根因命中）；若仍 ~13.6–14.4 min → 该容器非关键（或还要 Library/Caches 权限/metadata 内容或 lsd 另有卡点），看 lsd 采样栈是否还卡 libMobileGestalt。
+- 本轮新增工具/脚本：tools\round27.ps1、tools\dump-sda11.ps1、tools\wsl\hfsvm-inspect-sg.sh + run-sginspect.sh、hfsvm-inspect-tpl.sh + run-tplinspect.sh、hfsvm-putroot27.sh + putroot27-vm.sh。
+
 # 下一次开工（刷新于 2026-12-27 01:50）
 
 ## 最新（12-27 01:50）：暂停点（用户休息）。⑨慢启动：已缩小到「lsd 主线程在 InstalledContentLibrary/MI 注册路径里调 libMobileGestalt，内部异步等待卡 ~13 min」；**root25 镜像缺 `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache` 容器**（全盘无 mobilegestalt 缓存）。手机现跑 root26（root25.img + m7bs=k49）iOS 正常；所有后台任务已结束；未连接 adb/fastboot。
