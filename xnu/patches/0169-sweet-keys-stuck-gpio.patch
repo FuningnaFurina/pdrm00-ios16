@@ -1,0 +1,41 @@
+--- a/xnu/bsd/dev/sweet_keys.c
++++ b/xnu/bsd/dev/sweet_keys.c
+@@ -164,6 +164,7 @@
+ 	int state[3] = {0, 0, 0};
+ 	int last[3] = {0, 0, 0};                /* the look before this one */
+ 	bool live[3] = {false, false, false};   /* released has been seen: the input is believed */
++	unsigned held[3] = {0, 0, 0};		/* 0169: consecutive polls a volume pin has read low */
+ 	unsigned errors = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -216,6 +217,30 @@
+ 		} else {
+ 			errors = 0;
+ 		}
++		/* 0169: PMIC GPIO6 (volume up) on pdrm00 latches low after one press: its
++		 * input buffer (GPIO 0x41 VIN) is not supplied. Writing PMIC configuration
++		 * stays out of bounds, so a volume key that has read low for five seconds
++		 * is reported as released to iOS until the pin reads high again. That
++		 * delivers the missing HID up event and lets the power key go back to
++		 * sleeping the display instead of taking a screenshot. */
++		for (int k = 1; k < 3; ++k) {
++			if ((k != keys_gpio_key && k != keys_gpio2_key) || !ok[k]) {
++				continue;
++			}
++			if (now[k]) {
++				if (held[k] < 0xffffffffu) {
++					held[k]++;
++				}
++				if (held[k] == 250u) {
++					printf("SWEET KEYS: key=%d held low for 250 polls (~5000 ms): treating it as released until the pin reads high\n", k);
++				}
++				if (held[k] >= 250u) {
++					now[k] = 0;
++				}
++			} else {
++				held[k] = 0;
++			}
++		}
+ 		/* 0166: a key has changed when two looks in a row say so; a key that reads as
+ 		 * held before it has ever been seen released is not believed. */
+ 		for (int k = 0; k < 3; ++k) {
