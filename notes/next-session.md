@@ -1,4 +1,10 @@
-# 下一次开工（刷新于 2026-12-27 18:38）
+# 下一次开工（刷新于 2026-12-27 18:48）
+
+## 最新（12-27 18:48）：WiFi W1 探针计划已写（notes/M10-wifi-w1-probe.md）；root29 等用户测连续录音
+- 18:39–18:48：读 apollo_pcie.c 1–140/122–360/3620–3810 + PDRM00 fdt.dts pcie0 全节点（fdt.dts:10502–10557）→ 写 `notes/M10-wifi-w1-probe.md`（W1 实施四件事、apollo 行号、PDRM00 关键值、验收/风险）。要点：照 apollo(3810行) 搬 1–1811+入口结构，PHY sequence 必须用 PDRM00 自己的（fdt.dts:10557，~120 组三元组），cmd-db pa 0x80860000 与 sweet_rpmh 日志一致；新增 sweet_wifi.c + bsd/conf/files + sweet_ufs.c init 调用，补丁 0164，boot-arg `sweet_wifi=1`，验证只需 fastboot boot 新镜像 m2-m7bu.img（不用重刷 rootfs）。
+- 手机：root29 运行中（m7bt，clean，display on ~90–100 s），`logs/serial-root29.txt` 18:45 时 6543 行仍无 VoiceMemos；capture job `pwsh-257cc7a7de0d45a9` 到 ~18:58。
+- 下一步：① 用户回来测 VoiceMemos 连续录音（等 ~18:58）；② 按 M10-wifi-w1-probe.md 写 sweet_wifi.c → 0164 → CI → m7bu → 用户进 TWRP 后 fastboot boot 验 W1。
+- 本段文件待提交：notes/M10-wifi-w1-probe.md、notes/next-session.md。
 
 ## 最新（12-27 18:38）：**固件齐了：从 D:\刷机\PDRM00…ColorOS13 全量包解出 QCA6390(amss20/m3/bdwlan.elf/bdwlan.eXX/Data.msc/regdb.bin)、蓝牙(htbtfw/htnv)与振动(aw8697_haptic.bin 等)**；root29 等待用户测连续录音（capture 到 ~18:58）
 - 发现 `D:\刷机\PDRM00domestic_11_13.1.0.199CN01_2025062910090000.zip`（9.8GB，ColorOS 13，2025-06 构建；另有 ColorOS 11 A.18 rar 6.8GB 未用）。zip 内 `RADIO/modem.img`（FAT16 192,950,272 B）→ `image/qca6390/` 有 amss20.bin(4,372,624 B sha 6397b0d0…) m3.bin(sha ffde7562…) bdwlan.elf(57,932 sha 7fdb…) bdwlan.e01..e1a/e25 Data.msc；**本机没有 bd_j3s.elf/regdb.bin 的 bd_j3s 命名（那是小米 10T 板文件），PDRM00 的板文件就是 bdwlan.elf**；`RADIO/bluetooth.img`（=BTFM.img）→ image/ 有 htbtfw20.tlv(205,836 sha e4d3d107…) htnv20.bin(5,815 sha ad187a1d…) htbtfw10/htnv10/htbtfw20.ver；`IMAGES/odm.img`（sparse 1,094,435,112→EROFS 1,097,846,784）etc/wifi/ 有 **regdb.bin(19,348 sha f9bc516a…)、bdwlan.elf(57,908 sha b71205…)、bdwlanu.elf(57,908 sha 7b4605…)**，firmware/ 有 **aw8697_haptic.bin(5,765 sha 7b2b4df4…)、awinic_haptic_params.bin、awinic_haptic_gun_params.bin、aw8697_listen_pop_53.bin、aw8697_reserved_108/109.bin、tfa98xx.cnt**。
