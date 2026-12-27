@@ -7,7 +7,7 @@
 - 0168 CI（wait job pwsh-eb4273e8aa4b466c）：run 52113151740 SUCCESS，ART=17978681112 xnu-kernel SIZE=61168769、ART=17977713548 xnu-buildtree SIZE=23496454。build-m7bx.ps1 已填 17978681112/61168769；round29w4.ps1 就绪（boot m2-m7bx.img、capture root29w4 1800s）。
 - 手机：root29w3（m7bw）运行中，无 adb；root29w3 capture 到 21:41 左右结束。
 - **m7bx 已成**：k53（0168 W2b prep），`port\pdrm00\shim\m2-m7bx.img` 89,549,248 B md5 **F41380B4193DE592114A2DDC367C04AB**，payload-m7bx.bin 16,822,352 B（extra sweet_wifi=3）。用户进 TWRP 后跑 `tools\round29w4.ps1` 测 `SWEET WIFI: W2b prep DONE`。
-- **0169-sweet-keys-stuck-gpio.patch 已生成**（1,551 B，x158 树已改，orig 备份 `/root/work/x158/orig-0169/sweet_keys.c`，dry-run OK）：sweet_keys.c 加 `held[3]`，音量键引脚连续 250 次轮询（~5 s）为低就当作已释放（`now[k]=0`）直到引脚回高——不写 PMIC，给 iOS 补上缺失的 HID up，电源键即可重新用来息屏（不再被当截图组合）。待提交/CI；通过后写 build-m7by（0168+0169）一起烧。
+- **0169-sweet-keys-stuck-gpio.patch 已生成**（1,551 B，x158 树已改，orig 备份 `/root/work/x158/orig-0169/sweet_keys.c`，dry-run OK）：sweet_keys.c 加 `held[3]`，音量键引脚连续 250 次轮询（~5 s）为低就当作已释放（`now[k]=0`）直到引脚回高——不写 PMIC，给 iOS 补上缺失的 HID up，电源键即可重新用来息屏（不再被当截图组合）。待提交/CI（wait job pwsh-d4b60d1ab19e43e7，logs\wait-0169.log）；已写 tools\build-m7by.ps1（占位 ART_ID_0169/ART_SIZE_0169）+ tools\round29w5.ps1（boot m2-m7by.img，capture root29w5），CI 成功后填 artifact 构建 k54 再烧。
 
 ## 旧（12-27 21:14，已被上文取代）：**m7bw（k52: 0166 SPMI 锁 + 0167）已在手机 boot 成功（21:11:28）：W1 PASS + W2a PASS（MHI 0xdeadbeef、EE=0 PBL）、display on，0166 尚未有人按键测；0168 CI run 52113151740 queued；build-m7bx.ps1 / round29w4.ps1 已写好（占位符）**
 - root29w3 采集 `logs\serial-root29w3.txt`（21:11:28 起 1800 s，job pwsh-82fa550c90ce4ef3）。开机无 `SWEET KEYS: read error`；尚无按键事件（用户不在）。若用户回来按音量/电源键，查 `SWEET KEYS: key=1 down=1/down=0`、`read error … arb-status`、"gpio N polls" 是否消失，以及 `SWEET FB: display off`。
