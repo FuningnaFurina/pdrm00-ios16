@@ -1,4 +1,15 @@
-# 下一次开工（刷新于 2026-12-27 21:06）
+# 下一次开工（刷新于 2026-12-27 21:30）
+
+## 最新（12-27 21:30）：**m7bw(k52=0166 SPMI 锁+0167) 实测：③ 音量上键卡 0 复现且读数变干净（gpio6 APID25 RT 恒 0，vin=0x00；gpio7 vin=0x01 正常）；② 息屏失效 = 卡住的音量上键 HID 0xe9 down 不释放 → 电源键被 iOS 当截图组合（sel 17 而非 26/27，无 display off）；0166 生效（无 `SWEET KEYS: read error`）；0168 CI 成功（xnu-kernel artifact 17978681112 / 61,168,769 B，run 52113151740）→ build-m7bx.ps1 已填 artifact，后台构建 k53（W2b prep）中（logs\build-m7bx.log；job pwsh-8a1c620367aa40fc）→ 建好后用户进 TWRP 时跑 `tools\round29w4.ps1`（boot m2-m7bx.img，sweet_wifi=3，capture root29w4）**
+- root29w3（`logs\serial-root29w3.txt`，21:11:28 起 1800 s，job pwsh-82fa550c90ce4ef3）：`boot-arg sweet_wifi=2`；W1 PASS（smpa6 950 HPM…GDSCR 0xf822f000、PHY PCS 0xa6、root port 17cb:010b）、`the device on the link is 17cb:1101: THE QCA6390`、W2a DONE（BAR0 0x60300000 1024KB 64-bit，MHI version 0xdeadbeef cfg 0x800080，BHI +0x100 BHIe +0x224，state 0，exec env 0 PBL），display on。
+- 按键：key=1（音量上）只出现一次 `down=1 pon=0x4 gpio=0 gpio2=0x1` → HID `0xe9 down (1 clients)`，之后没有 down=0 / 0xe9 up，一直 `gpio still down after N polls`（至 16500 polls ~330 s），dump `gpio held apid=25 ok=1 subtype=0x11 mode=0 vin=0 pull=0 din=0 dout=0x1 en=0x80 rt=0`；对照 `gpio2 ref apid=26 ok=1 subtype=0x11 mode=0 vin=0x1 pull=0 din=0 dout=0x1 en=0x80 rt=0x1`。key=2 5 次正常；key=0（电源）9 次按放（`down=1 pon=0x5`/`down=0 pon=0x4`，HID 0x30 down/up 各 9），但 display off 0 次（只有 `SWEET AKS: SpringBoard sel 17`，无 sel 26/27、无 backlight 0）→ 卡住的音量上键把电源键变成截图组合。
+- 疑因（未验证）：`device-report\fdt.dts` key_vol_up_default(gpio6)/key_vol_down_default(gpio7) 都 power-source=<0x01>，但 PMIC GPIO 0x41(DIG_VIN_CTL) gpio6=0、gpio7=1 → 可能固件只配了 vol_down 的 VIN。要修需写 PMIC 0x41=1（违反“PMIC 只读”红线，需用户同意）或软件兜底（忽略卡键/超时释放）。
+- 0168 CI（wait job pwsh-eb4273e8aa4b466c）：run 52113151740 SUCCESS，ART=17978681112 xnu-kernel SIZE=61168769、ART=17977713548 xnu-buildtree SIZE=23496454。build-m7bx.ps1 已填 17978681112/61168769；round29w4.ps1 就绪（boot m2-m7bx.img、capture root29w4 1800s）。
+- 手机：root29w3（m7bw）运行中，无 adb；root29w3 capture 到 21:41 左右结束。
+
+## 旧（12-27 21:14，已被上文取代）：**m7bw（k52: 0166 SPMI 锁 + 0167）已在手机 boot 成功（21:11:28）：W1 PASS + W2a PASS（MHI 0xdeadbeef、EE=0 PBL）、display on，0166 尚未有人按键测；0168 CI run 52113151740 queued；build-m7bx.ps1 / round29w4.ps1 已写好（占位符）**
+- root29w3 采集 `logs\serial-root29w3.txt`（21:11:28 起 1800 s，job pwsh-82fa550c90ce4ef3）。开机无 `SWEET KEYS: read error`；尚无按键事件（用户不在）。若用户回来按音量/电源键，查 `SWEET KEYS: key=1 down=1/down=0`、`read error … arb-status`、"gpio N polls" 是否消失，以及 `SWEET FB: display off`。
+- 0168 CI（wait job **pwsh-eb4273e8aa4b466c**，logs\wait-0168.log，run 52113151740）。成功→查 artifact id/size：GET `https://api.github.com/repos/FuningnaFurina/pdrm00-ios16/actions/runs/52113151740/artifacts`（或等 wait 日志给 id？它只报 SUCCESS；用 api 查 xnu-kernel artifact），替换 tools\build-m7bx.ps1 里 `ART_ID_0168`/`ART_SIZE_0168` → 后台跑 build-m7bx.ps1 → 成功后用户 TWRP 时跑 `tools\round29w4.ps1`（sweet_wifi=3，查 `SWEET WIFI: W2b prep DONE` / `W2b prep failed`）；失败则按 append-only 打 0169。
 
 ## 最新（12-27 21:06）：**0167 CI 成功（k52: run 52111158935 SUCCESS，xnu-kernel artifact 17977233828 / 61,163,363 B）；正在构建 m7bw；0168（W2b prep）已提交等 CI；用户仍在 TWRP**
 - 0168（W2b prep）提交：`xnu/patches/0168-sweet-wifi-w2b-prep.patch`（19,599 B）、notes/next-session.md、notes/M10-wifi-w2b-plan.md；提交后查 CI（`logs\wait-0168.log` 或 gh-commit 输出无 run id，用 api 查最新 run）。
