@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -688,6 +688,88 @@
+ 	return id == 0x110117cb;
+ }
+ 
++
++/* ---- step W2a: the chip's BAR, and its MHI and BHI registers read (no DMA yet) -------------------------------- */
++
++#define MEM_WINDOW              0x60300000UL
++#define MEM_WINDOW_SIZE         0x03d00000UL
++#define ATU_REGION(n)           (0x200u * (n))
++#define ATU_TYPE_MEM            0x0
++#define MHI_VER                 0x08
++#define MHI_CFG                 0x10
++#define MHI_BHI_OFF             0x28
++#define MHI_BHIE_OFF            0x2c
++#define MHI_STATUS              0x48
++#define BHI_EXECENV             0x28
++#define BHI_STATUS              0x2c
++#define BHI_ERRCODE             0x30
++
++static vm_offset_t bar;
++static vm_offset_t bar_mapped;
++
++static const char *
++execution_environment(uint32_t ee)
++{
++	static const char *const names[] = { "PBL (the boot ROM: waiting for its first image)", "SBL", "AMSS (the firmware runs)",
++		"RDDM (a crash dump)", "WFW", "PTHRU", "EDL", "FP", "UEFI" };
++
++	return ee < sizeof(names) / sizeof(names[0]) ? names[ee] : "unknown";
++}
++
++static bool
++sweet_wifi_mhi_look(void)
++{
++	uint32_t size, low, mhi_ver, mhi_cfg, bhi, bhie, status, ee, at;
++
++	/* BAR0's size: all ones written, what reads back */
++	low = rd(conf + 0x10);
++	wr(conf + 0x10, 0xffffffff);
++	size = ~(rd(conf + 0x10) & ~0xfu) + 1;
++	wr(conf + 0x10, low);
++	if (size == 0 || size > MEM_WINDOW_SIZE || (low & 0x1)) {
++		say("sweet wifi: W2a: BAR0 is not a memory BAR of a size this takes (reads %#x, size %#x)\n", low, size);
++		return false;
++	}
++	at = (uint32_t)((MEM_WINDOW + size - 1) & ~(uint64_t)(size - 1));
++	wr(conf + 0x10, at | (low & 0xf));
++	if ((low & 0x6) == 0x4) {
++		wr(conf + 0x14, 0);             /* the high word of a 64-bit BAR */
++	}
++	/* iATU region 1: the memory window, out as memory requests to the same addresses */
++	wr(atu + ATU_REGION(1) + ATU_LOWER_BASE, (uint32_t)MEM_WINDOW);
++	wr(atu + ATU_REGION(1) + ATU_UPPER_BASE, 0);
++	wr(atu + ATU_REGION(1) + ATU_LIMIT, (uint32_t)(MEM_WINDOW + MEM_WINDOW_SIZE - 1));
++	wr(atu + ATU_REGION(1) + ATU_LOWER_TARGET, (uint32_t)MEM_WINDOW);
++	wr(atu + ATU_REGION(1) + ATU_UPPER_TARGET, 0);
++	wr(atu + ATU_REGION(1) + ATU_CTRL1, ATU_TYPE_MEM);
++	wr(atu + ATU_REGION(1) + ATU_CTRL2, ATU_ENABLE);
++	/* the root port forwards the window (memory base and limit, in 1 MB units), the chip decodes memory, masters */
++	wr(dbi + 0x20, (uint32_t)(((MEM_WINDOW + MEM_WINDOW_SIZE - 1) >> 16) & 0xfff0) << 16 | (uint32_t)((MEM_WINDOW >> 16) & 0xfff0));
++	wr(conf + 0x04, rd(conf + 0x04) | 0x6);
++	bar_mapped = size < 0x100000 ? size : 0x100000;
++	bar = ml_io_map(at, bar_mapped);
++	if (bar == 0) {
++		say("sweet wifi: W2a: cannot map BAR0\n");
++		return false;
++	}
++	mhi_ver = rd(bar + MHI_VER);
++	mhi_cfg = rd(bar + MHI_CFG);
++	bhi = rd(bar + MHI_BHI_OFF);
++	bhie = rd(bar + MHI_BHIE_OFF);
++	status = rd(bar + MHI_STATUS);
++	say("sweet wifi: W2a: BAR0 at %#x, %u KB (%s); MHI version %#x, config %#x, BHI at +%#x, BHIe at +%#x; MHI state %u%s%s\n",
++	    at, size / 1024, (low & 0x6) == 0x4 ? "64-bit" : "32-bit", mhi_ver, mhi_cfg, bhi, bhie, status >> 8 & 0xff,
++	    (status & 1) ? ", ready" : "", (status & 4) ? ", SYSTEM ERROR" : "");
++	if (bhi == 0 || bhi == 0xffffffffu || bhi >= bar_mapped) {
++		say("sweet wifi: W2a: no BHI block where MHI says (%#x)\n", bhi);
++		return false;
++	}
++	ee = rd(bar + bhi + BHI_EXECENV);
++	say("sweet wifi: W2a: the chip's execution environment: %u, %s; BHI status %#x, error %#x\n", ee, execution_environment(ee),
++	    rd(bar + bhi + BHI_STATUS), rd(bar + bhi + BHI_ERRCODE));
++	return true;
++}
++
+ /* ---- W1 probe entry (port of apollo wifi_bring_up's W1 half) -------------------------------- */
+ 
+ static volatile bool started;
+@@ -771,10 +853,17 @@
+ 	if (!PE_parse_boot_argn("sweet_wifi", &stage, sizeof(stage)) || stage == 0) {
+ 		return;
+ 	}
+-	printf("SWEET WIFI: boot-arg sweet_wifi=%u: W1 probe\n", stage);
+-	if (sweet_wifi_bring_up() == 0) {
+-		printf("SWEET WIFI: link up 17cb:1101\n");
+-	} else {
++	printf("SWEET WIFI: boot-arg sweet_wifi=%u: probe up to %s\n", stage, stage >= 2 ? "W2a (W1 + MHI/BHI registers)" : "W1 (link)");
++	if (sweet_wifi_bring_up() != 0) {
+ 		printf("SWEET WIFI: W1 probe failed\n");
++		return;
++	}
++	printf("SWEET WIFI: link up 17cb:1101\n");
++	if (stage >= 2) {
++		if (sweet_wifi_mhi_look()) {
++			printf("SWEET WIFI: W2a DONE: the chip's MHI and BHI registers answer through BAR0\n");
++		} else {
++			printf("SWEET WIFI: W2a failed\n");
++		}
+ 	}
+ }
