@@ -1,0 +1,419 @@
+--- a/xnu/bsd/dev/sweet_wifi.c
++++ b/xnu/bsd/dev/sweet_wifi.c
+@@ -770,6 +770,393 @@
+ 	return true;
+ }
+ 
++/* ---- the chip's preparation before MHI power-up (ath11k_pci_power_up), and the diagnostics ------------------ */
++
++/*
++ * What Linux does for a QCA6390 before the first stage goes over BHI: ath11k_pci_power_up() (drivers/net/wireless/ath/ath11k/pci.c) is
++ *   ath11k_pci_sw_reset(power_on = true)   mdelay(100); ltssm; clear interrupts; wlaon power control; fix_l1ss (hw_params .fix_l1ss =
++ *                                          true for "qca6390 hw2.0", core.c); mhi clear vector; debug registers; SoC global reset;
++ *                                          MHICTRL reset
++ *   ath11k_pci_aspm_disable()
++ *   ath11k_pci_msi_enable()                (the MSI enable is moved here from W2c: first_stage() does it, after the SMMU is on)
++ *   ath11k_mhi_start()                     mhi_prepare_for_power_up() (BHIe RX registers cleared), mhi_sync_power_up() =
++ *                                          mhi_async_power_up() (drivers/bus/mhi/host/pm.c): BHI INTVEC, execution environment, state,
++ *                                          SYS_ERR reset, then mhi_fw_load_handler() = first_stage()
++ * The chip's own registers above 0x80000 are reached through a window in the BAR (pcic.h, pci.c ath11k_pci_window_{read,write}32(),
++ * hw_params .static_window_map = false for QCA6390): window register at +0x310c, bit 30 enable, the value is offset[24:19]; the data is
++ * at +0x80000 + offset[18:0]. Offsets below 0x80000 are direct. force wake (PCIE_SOC_WAKE_PCIE_LOCAL_REG) is not part of the power-up
++ * (ath11k_pci_power_down() only), and the wakeup/release hooks are used once ATH11K_FLAG_DEVICE_INIT_DONE is set: not here.
++ */
++static uint32_t chip_window;              /* the chip-internal window last selected */
++static uint32_t sweet_wifi_hold_ms;       /* boot-arg sweet_wifi_pause: pause after each announced step */
++
++static void
++sweet_wifi_hold(const char *next)
++{
++	if (sweet_wifi_hold_ms) {
++		say("sweet wifi: W2b: next: %s (in %u ms)\n", next, sweet_wifi_hold_ms);
++		sleep_ms(sweet_wifi_hold_ms);
++	}
++}
++
++#define MHI_CTRL                0x38            /* MHI control */
++#define BHI_INTVEC              0x20            /* BHI interrupt vector */
++#define CHIP_WINDOW_ENABLE      0x40000000u     /* ATH11K_PCI_WINDOW_ENABLE_BIT (pcic.h) */
++#define CHIP_WINDOW_REG         0x310c          /* ATH11K_PCI_WINDOW_REG_ADDRESS */
++#define CHIP_WINDOW_START       0x80000u        /* ATH11K_PCI_WINDOW_START */
++#define CHIP_WINDOW_RANGE       0x7ffffu        /* ATH11K_PCI_WINDOW_RANGE_MASK GENMASK(18, 0) */
++#define CHIP_WINDOW_VALUE(o)    ((o) >> 19 & 0x3fu)     /* ATH11K_PCI_WINDOW_VALUE_MASK GENMASK(24, 19) */
++#define CHIP_PARF_LTSSM         0x1e081b0u      /* PCIE_PCIE_PARF_LTSSM (pci.h) */
++#define CHIP_LTSSM_VALUE        0x111u          /* PARM_LTSSM_VALUE */
++#define CHIP_GCC_HOT_RST        0x1e402bcu      /* GCC_GCC_PCIE_HOT_RST */
++#define CHIP_GCC_HOT_RST_VAL    0x10u           /* GCC_GCC_PCIE_HOT_RST_VAL */
++#define CHIP_INT_ALL_CLEAR      0x1e08228u      /* PCIE_PCIE_INT_ALL_CLEAR */
++#define CHIP_INT_CLEAR_ALL      0xffffffffu     /* PCIE_INT_CLEAR_ALL */
++#define CHIP_QFPROM_PWR_CTRL    0x1f8031cu      /* WLAON_QFPROM_PWR_CTRL_REG */
++#define CHIP_QFPROM_VDD4BLOW    0x4u            /* QFPROM_PWR_CTRL_VDD4BLOW_MASK */
++#define CHIP_SYSCLK_EN_SEL      0x1e0c0acu      /* qca6390_regs .pcie_qserdes_sysclk_en_sel (hw.c) */
++#define CHIP_SYSCLK_EN_SEL_VAL  0x10u           /* PCIE_QSERDES_COM_SYSCLK_EN_SEL_VAL, mask 0xffffffff */
++#define CHIP_OSC_DTCT_CONFIG1   0x1e0c628u      /* qca6390_regs .pcie_pcs_osc_dtct_config_base (hw.c) */
++#define CHIP_OSC_DTCT_CONFIG2   (CHIP_OSC_DTCT_CONFIG1 + 0x4)   /* PCIE_PCS_OSC_DTCT_CONFIG2_REG */
++#define CHIP_OSC_DTCT_CONFIG4   (CHIP_OSC_DTCT_CONFIG1 + 0xc)   /* PCIE_PCS_OSC_DTCT_CONFIG4_REG */
++#define CHIP_OSC_DTCT_MASK      0x000000ffu     /* PCIE_PCS_OSC_DTCT_CONFIG_MSK (the values: 0x02, 0x52, 0xff) */
++#define CHIP_TXVECDB            0x360u          /* PCIE_TXVECDB (ath11k mhi.h) */
++#define CHIP_TXVECSTATUS        0x368u          /* PCIE_TXVECSTATUS */
++#define CHIP_RXVECDB            0x394u          /* PCIE_RXVECDB */
++#define CHIP_RXVECSTATUS        0x39cu          /* PCIE_RXVECSTATUS */
++#define CHIP_Q6_COOKIE          0x1f80500u      /* PCIE_Q6_COOKIE_ADDR */
++#define CHIP_WARM_SW_ENTRY      0x1f80504u      /* WLAON_WARM_SW_ENTRY */
++#define CHIP_RESET_CAUSE        0x1f8060cu      /* WLAON_SOC_RESET_CAUSE_REG: a read-clear register */
++#define CHIP_GLOBAL_RESET       0x3008u         /* PCIE_SOC_GLOBAL_RESET */
++#define CHIP_GLOBAL_RESET_V     1u              /* PCIE_SOC_GLOBAL_RESET_V */
++#define CHIP_SOC_WAKE           0x3004u         /* PCIE_SOC_WAKE_PCIE_LOCAL_REG (read in the diagnostics only) */
++#define CHIP_TCSR_HW_VERSION    0x0224u         /* TCSR_SOC_HW_VERSION (pci.c), read by ath11k_pci_probe() */
++#define BHIE_RXVECADDR_LOW      0x60            /* BHIE_RXVECADDR_LOW_OFFS .. BHIE_RXVECSTATUS_OFFS (0x78): mhi_prepare_for_power_up() clears them */
++#define BHIE_RXVECSTATUS        0x78
++#define MHICTRL_RESET           (1u << 1)       /* as in W2c's list below */
++#define MHISTATUS_STATE_SHIFT   8
++#define MHI_EE_AMSS             2
++#define MHI_STATE_SYS_ERR       0xff            /* MHI_STATE_SYS_ERR, include/linux/mhi.h */
++#define MHI_EE_PBL              0               /* MHI_IN_PBL(): PBL, PTHRU, EDL; MHI_POWER_UP_CAPABLE() adds AMSS (host/internal.h) */
++#define MHI_EE_PTHRU            5               /* MHI_EE_LIST order: PBL SBL AMSS RDDM WFW PTHRU EDL (names[] above) */
++#define MHI_EE_EDL              6
++#define PCI_CAP_EXP             0x10
++
++static uint32_t chip_window;            /* ath11k_pci->register_window: the window last selected */
++
++static void wifi_final_dump(const char *why);
++static void wifi_rddm_collect(const char *why);
++static bool w2c_rddm_prepare(void);
++static bool w2c_msi_setup(void);
++
++static bool
++chip_window_ok(void)
++{
++	return bar_mapped >= 2 * CHIP_WINDOW_START;
++}
++
++/* ath11k_pci_select_window(): the window register written when the window changes (then read back, to flush it) */
++static void
++chip_select_window(uint32_t offset)
++{
++	uint32_t window = CHIP_WINDOW_VALUE(offset);
++
++	if (window != chip_window) {
++		wr(bar + CHIP_WINDOW_REG, CHIP_WINDOW_ENABLE | window);
++		(void)rd(bar + CHIP_WINDOW_REG);
++		chip_window = window;
++	}
++}
++
++/* ath11k_pcic_read32() (__ath11k_pcic_read32(): direct below ATH11K_PCI_WINDOW_START, ath11k_pci_window_read32() above) */
++static uint32_t
++chip_rd(uint32_t offset)
++{
++	if (offset < CHIP_WINDOW_START) {
++		return rd(bar + offset);
++	}
++	if (!chip_window_ok()) {
++		return ~0u;
++	}
++	chip_select_window(offset);
++	return rd(bar + CHIP_WINDOW_START + (offset & CHIP_WINDOW_RANGE));
++}
++
++static void
++chip_wr(uint32_t offset, uint32_t value)
++{
++	if (offset < CHIP_WINDOW_START) {
++		wr(bar + offset, value);
++		return;
++	}
++	if (!chip_window_ok()) {
++		return;
++	}
++	chip_select_window(offset);
++	wr(bar + CHIP_WINDOW_START + (offset & CHIP_WINDOW_RANGE), value);
++}
++
++/* ath11k_pci_restore_window(): the window register's content is cleared by a global reset; written again from the cache */
++static void
++chip_restore_window(void)
++{
++	wr(bar + CHIP_WINDOW_REG, CHIP_WINDOW_ENABLE | chip_window);
++	(void)rd(bar + CHIP_WINDOW_REG);
++}
++
++/* ath11k_pci_set_link_reg(): up to ten tries until the masked bits read back as asked */
++static bool
++chip_set_reg(uint32_t offset, uint32_t value, uint32_t mask, const char *name)
++{
++	uint32_t v = chip_rd(offset);
++
++	if ((v & mask) == value) {
++		say("sweet wifi: prep: %s (%#x) already reads %#x\n", name, offset, v);
++		return true;
++	}
++	for (int i = 0; i < 10; i++) {
++		chip_wr(offset, (v & ~mask) | value);
++		v = chip_rd(offset);
++		if ((v & mask) == value) {
++			say("sweet wifi: prep: %s (%#x) set to %#x (try %d)\n", name, offset, v, i + 1);
++			return true;
++		}
++		sleep_ms(2);
++	}
++	say("sweet wifi: prep: failed to set %s (%#x): %#x != %#x\n", name, offset, v & mask, value);
++	return false;
++}
++
++/* ath11k_pci_fix_l1ss() */
++static void
++chip_fix_l1ss(void)
++{
++	chip_set_reg(CHIP_SYSCLK_EN_SEL, CHIP_SYSCLK_EN_SEL_VAL, 0xffffffffu, "QSERDES SYSCLK_EN_SEL");
++	chip_set_reg(CHIP_OSC_DTCT_CONFIG1, 0x02, CHIP_OSC_DTCT_MASK, "PCS OSC_DTCT_CONFIG1");
++	chip_set_reg(CHIP_OSC_DTCT_CONFIG2, 0x52, CHIP_OSC_DTCT_MASK, "PCS OSC_DTCT_CONFIG2");
++	chip_set_reg(CHIP_OSC_DTCT_CONFIG4, 0xff, CHIP_OSC_DTCT_MASK, "PCS OSC_DTCT_CONFIG4");
++}
++
++/* ath11k_pci_enable_ltssm() */
++static void
++chip_enable_ltssm(void)
++{
++	uint32_t v = chip_rd(CHIP_PARF_LTSSM);
++
++	/* "PCIE link seems very unstable after the Hot Reset" */
++	for (int i = 0; v != CHIP_LTSSM_VALUE && i < 5; i++) {
++		if (v == ~0u) {
++			sleep_ms(5);
++		}
++		chip_wr(CHIP_PARF_LTSSM, CHIP_LTSSM_VALUE);
++		v = chip_rd(CHIP_PARF_LTSSM);
++	}
++	say("sweet wifi: prep: ltssm %#x (PARF_LTSSM %#x)\n", v, CHIP_PARF_LTSSM);
++	v = chip_rd(CHIP_GCC_HOT_RST);
++	v |= CHIP_GCC_HOT_RST_VAL;
++	chip_wr(CHIP_GCC_HOT_RST, v);
++	v = chip_rd(CHIP_GCC_HOT_RST);
++	say("sweet wifi: prep: pcie_hot_rst %#x (GCC_PCIE_HOT_RST %#x)\n", v, CHIP_GCC_HOT_RST);
++	sleep_ms(5);
++}
++
++/* ath11k_pci_clear_dbg_registers() */
++static void
++chip_clear_dbg_registers(void)
++{
++	uint32_t cookie, warm, cause;
++
++	cookie = chip_rd(CHIP_Q6_COOKIE);               /* read cookie */
++	warm = chip_rd(CHIP_WARM_SW_ENTRY);
++	sleep_ms(10);
++	chip_wr(CHIP_WARM_SW_ENTRY, 0);                 /* "to prevent Q6 from continuing warm path and entering dead loop" */
++	sleep_ms(10);
++	say("sweet wifi: prep: pcie_q6_cookie_addr %#x, wlaon_warm_sw_entry %#x, then %#x\n", cookie, warm, chip_rd(CHIP_WARM_SW_ENTRY));
++	cause = chip_rd(CHIP_RESET_CAUSE);              /* "a read clear register. clear the register to prevent Q6 from entering wrong code path" */
++	say("sweet wifi: prep: soc reset cause %u\n", cause);
++}
++
++/* ath11k_pci_soc_global_reset(): the chip goes back to PBL */
++static void
++chip_soc_global_reset(void)
++{
++	uint32_t val = chip_rd(CHIP_GLOBAL_RESET);
++
++	val |= CHIP_GLOBAL_RESET_V;
++	chip_wr(CHIP_GLOBAL_RESET, val);
++	(void)chip_rd(CHIP_GLOBAL_RESET);               /* flush the posted write */
++	sleep_ms(10);                                   /* Linux: "exact time to sleep is uncertain" */
++	val &= ~CHIP_GLOBAL_RESET_V;                    /* "toggle V bit back otherwise stuck in reset status" */
++	chip_wr(CHIP_GLOBAL_RESET, val);
++	(void)chip_rd(CHIP_GLOBAL_RESET);
++	sleep_ms(10);
++	val = chip_rd(CHIP_GLOBAL_RESET);
++	if (val == 0xffffffffu) {
++		say("sweet wifi: prep: link down error during global reset\n");
++	}
++	chip_restore_window();
++	say("sweet wifi: prep: global reset done (PCIE_SOC_GLOBAL_RESET reads %#x)\n", val);
++}
++
++/* the root of the chip's configuration space as W1 and W2a left it, and after the reset */
++struct cfg_snap {
++	uint32_t id, command, bar0, bar1;
++	bool link;
++};
++
++static void
++cfg_look(const char *when, struct cfg_snap *s)
++{
++	s->id = rd(conf);
++	s->command = rd(conf + 0x04) & 0xffff;
++	s->bar0 = rd(conf + 0x10);
++	s->bar1 = rd(conf + 0x14);
++	s->link = link_up();
++	say("sweet wifi: prep: %s: PCI id %#x, command %#x, BAR0 %#x:%#x, link %s (port debug %#x)\n", when, s->id, s->command, s->bar1, s->bar0,
++	    s->link ? "up" : "DOWN", rd(dbi + DBI_PORT_DEBUG1));
++}
++
++/* the offset of a capability in the chip's configuration space, 0: none */
++static uint32_t
++chip_capability(uint32_t id)
++{
++	uint32_t cap = rd(conf + 0x34) & 0xfc;
++
++	for (unsigned hops = 0; cap != 0 && hops < 48; hops++) {
++		uint32_t word = rd(conf + cap);
++
++		if ((word & 0xff) == id) {
++			return cap;
++		}
++		cap = word >> 8 & 0xfc;
++	}
++	return 0;
++}
++
++/* ath11k_pci_aspm_disable(): L0s and L1 off in the chip's link control (bits 1:0 of PCI_EXP_LNKCTL; Linux keeps the old value to restore) */
++static void
++chip_aspm_disable(void)
++{
++	uint32_t cap = chip_capability(PCI_CAP_EXP), v;
++
++	if (cap == 0) {
++		say("sweet wifi: prep: no PCI Express capability in the chip's list: ASPM left alone\n");
++		return;
++	}
++	v = rd(conf + cap + 0x10);
++	say("sweet wifi: prep: link_ctl %#x (PCIe capability at conf+%#x): L0s %u L1 %u; both off\n", v & 0xffff, cap, v & 1, v >> 1 & 1);
++	/* the high half is the link status, whose bits 14 and 15 are write-1-to-clear: written as zeros */
++	wr(conf + cap + 0x10, (v & 0xfffcu));
++	say("sweet wifi: prep: link_ctl now %#x\n", rd(conf + cap + 0x10) & 0xffff);
++}
++
++/* ath11k_pci_power_up()'s part before the BHI load: see the comment above. false: the chip or its link is not there. */
++static bool
++chip_prepare(void)
++{
++	struct cfg_snap before, after;
++	uint32_t v, bhi, bhie, ee, state, hw;
++	uint64_t began;
++
++	if (!chip_window_ok()) {
++		say("sweet wifi: prep: BAR0 is mapped for only %#lx bytes, the window needs %#x: no preparation\n", (unsigned long)bar_mapped,
++		    2 * CHIP_WINDOW_START);
++		return false;
++	}
++	cfg_look("before", &before);
++	hw = rd(bar + CHIP_TCSR_HW_VERSION);
++	bhi = rd(bar + MHI_BHI_OFF);                    /* (read once; all ones from a chip that does not answer: no read through it) */
++	say("sweet wifi: prep: TCSR_SOC_HW_VERSION %#x (major %u, minor %u); before: MHISTATUS %#x, MHICTRL %#x, BHI at +%#x, BHI execution environment %#x\n", hw,
++	    hw >> 8 & 0xf, hw & 0xff, rd(bar + MHI_STATUS), rd(bar + MHI_CTRL), bhi,
++	    bhi != 0 && bhi != ~0u && (uint64_t)bhi + BHI_EXECENV + 4 <= bar_mapped ? rd(bar + bhi + BHI_EXECENV) : ~0u);
++	sweet_wifi_hold("the chip-internal registers: the BAR window register, then the chip's PARF LTSSM, GCC hot reset, interrupt clear, WLAON power control, "
++	    "QSERDES/PCS L1SS registers, BHIe/MHI vector registers, WLAON warm entry");
++	chip_window = 0;                                /* ath11k_pci_power_up(): ab_pci->register_window = 0 */
++	chip_restore_window();                          /* (the window register itself is not written by Linux here; it is by its restore, as after the reset) */
++	/* ath11k_pci_sw_reset(power_on = true) */
++	sleep_ms(100);                                  /* mdelay(100) */
++	chip_enable_ltssm();
++	chip_wr(CHIP_INT_ALL_CLEAR, CHIP_INT_CLEAR_ALL);        /* ath11k_pci_clear_all_intrs(): the WAR for the PCIe hot reset's interrupt */
++	v = chip_rd(CHIP_QFPROM_PWR_CTRL);              /* ath11k_pci_set_wlaon_pwr_ctrl() */
++	v &= ~CHIP_QFPROM_VDD4BLOW;
++	chip_wr(CHIP_QFPROM_PWR_CTRL, v);
++	say("sweet wifi: prep: wlaon qfprom power control %#x (cleared VDD4BLOW), interrupts cleared\n", v);
++	chip_fix_l1ss();                                /* hw_params.fix_l1ss */
++	/* ath11k_mhi_clear_vector(): the BHIe vector registers (below the window: direct) */
++	chip_wr(CHIP_TXVECDB, 0);
++	chip_wr(CHIP_TXVECSTATUS, 0);
++	chip_wr(CHIP_RXVECDB, 0);
++	chip_wr(CHIP_RXVECSTATUS, 0);
++	chip_clear_dbg_registers();
++	sweet_wifi_hold("the SoC global reset (PCIE_SOC_GLOBAL_RESET): the chip restarts in PBL");
++	chip_soc_global_reset();
++	/* ath11k_mhi_set_mhictrl_reset(): "After SOC_GLOBAL_RESET, MHISTATUS may still have SYSERR bit set and thus need to set MHICTRL_RESET" */
++	v = rd(bar + MHI_STATUS);
++	say("sweet wifi: prep: mhistatus %#x after the global reset; MHICTRL_RESET written\n", v);
++	wr(bar + MHI_CTRL, MHICTRL_RESET);
++	sleep_ms(10);
++	/* the link, the configuration space and the BAR as they were? (Linux only warns when the reset read comes back all ones) */
++	for (began = now_us(); now_us() - began < 1000000 && !link_up(); ) {
++		sleep_ms(10);
++	}
++	cfg_look("after the global reset", &after);
++	if (!after.link || after.id != 0x110117cb) {
++		say("sweet wifi: prep: THE LINK OR THE CHIP IS GONE after the global reset\n");
++		return false;
++	}
++	if (after.bar0 != before.bar0 || after.bar1 != before.bar1) {
++		say("sweet wifi: prep: BAR0 changed in the reset (%#x:%#x was %#x:%#x): written again\n", after.bar1, after.bar0, before.bar1, before.bar0);
++		wr(conf + 0x10, before.bar0);
++		wr(conf + 0x14, before.bar1);
++	}
++	if ((after.command & 0x6) != 0x6) {
++		say("sweet wifi: prep: the command register lost memory/master (%#x): written again\n", after.command);
++		wr(conf + 0x04, (rd(conf + 0x04) & 0xffff) | 0x6);
++	}
++	/* the chip's MMIO answers again? */
++	for (began = now_us(); now_us() - began < 2000000; sleep_ms(10)) {
++		v = rd(bar + MHI_VER);
++		if (v != ~0u && v != 0) {
++			break;
++		}
++	}
++	say("sweet wifi: prep: MHI version %#x %llu ms after the reset's end; BAR0 reads back %#x\n", v, (now_us() - began) / 1000, rd(conf + 0x10));
++	chip_aspm_disable();                            /* ath11k_pci_aspm_disable() */
++	/* mhi_prepare_for_power_up(): BHI and BHIe offsets, the BHIe RX registers cleared ("POR values are undefined"); the RDDM table that follows is not ported */
++	bhi = rd(bar + MHI_BHI_OFF);
++	bhie = rd(bar + MHI_BHIE_OFF);
++	if (bhi == 0 || bhi >= bar_mapped || bhie == 0 || bhie + BHIE_RXVECSTATUS + 4 > bar_mapped) {
++		say("sweet wifi: prep: BHI offset %#x or BHIe offset %#x out of range\n", bhi, bhie);
++		return false;
++	}
++	for (uint32_t o = BHIE_RXVECADDR_LOW; o <= BHIE_RXVECSTATUS; o += 4) {
++		wr(bar + bhie + o, 0);
++	}
++	/* mhi_async_power_up() */
++	wr(bar + bhi + BHI_INTVEC, 0);                  /* Setup BHI INTVEC */
++	ee = rd(bar + bhi + BHI_EXECENV);
++	state = rd(bar + MHI_STATUS) >> MHISTATUS_STATE_SHIFT & 0xff;
++	say("sweet wifi: prep: power on with execution environment %u (%s), MHI state %#x, BHI at +%#x, BHIe at +%#x\n", ee, execution_environment(ee), state,
++	    bhi, bhie);
++	if (!(ee == MHI_EE_PBL || ee == MHI_EE_PTHRU || ee == MHI_EE_EDL || ee == MHI_EE_AMSS)) {       /* MHI_POWER_UP_CAPABLE() */
++		say("sweet wifi: prep: %s is not a valid execution environment for power on\n", execution_environment(ee));
++		return false;
++	}
++	if (state == MHI_STATE_SYS_ERR) {
++		/* mhi_set_mhi_state(RESET): MHICTRL.RESET = 1, polled until the chip clears it (25 ms steps), then INTVEC again */
++		wr(bar + MHI_CTRL, rd(bar + MHI_CTRL) | MHICTRL_RESET);
++		for (began = now_us(); now_us() - began < 10000000 && (rd(bar + MHI_CTRL) & MHICTRL_RESET); ) {
++			sleep_ms(25);
++		}
++		say("sweet wifi: prep: SYS_ERR: MHI reset %s after %llu ms (MHICTRL %#x)\n", (rd(bar + MHI_CTRL) & MHICTRL_RESET) ? "NOT cleared" : "cleared",
++		    (now_us() - began) / 1000, rd(bar + MHI_CTRL));
++		wr(bar + bhi + BHI_INTVEC, 0);          /* "device cleares INTVEC as part of RESET processing, re-program it" */
++	}
++	say("sweet wifi: prep: done: MHISTATUS %#x, MHICTRL %#x, BHI status %#x\n", rd(bar + MHI_STATUS), rd(bar + MHI_CTRL), rd(bar + bhi + BHI_STATUS));
++	return true;
++}
++
++
+ /* ---- W1 probe entry (port of apollo wifi_bring_up's W1 half) -------------------------------- */
+ 
+ static volatile bool started;
+@@ -853,7 +1240,9 @@
+ 	if (!PE_parse_boot_argn("sweet_wifi", &stage, sizeof(stage)) || stage == 0) {
+ 		return;
+ 	}
+-	printf("SWEET WIFI: boot-arg sweet_wifi=%u: probe up to %s\n", stage, stage >= 2 ? "W2a (W1 + MHI/BHI registers)" : "W1 (link)");
++	PE_parse_boot_argn("sweet_wifi_pause", &sweet_wifi_hold_ms, sizeof(sweet_wifi_hold_ms));
++	printf("SWEET WIFI: boot-arg sweet_wifi=%u: probe up to %s\n", stage,
++	    stage >= 3 ? "W2b prep (W1 + W2a + chip preparation)" : stage == 2 ? "W2a (W1 + MHI/BHI registers)" : "W1 (link)");
+ 	if (sweet_wifi_bring_up() != 0) {
+ 		printf("SWEET WIFI: W1 probe failed\n");
+ 		return;
+@@ -866,4 +1255,11 @@
+ 			printf("SWEET WIFI: W2a failed\n");
+ 		}
+ 	}
++	if (stage >= 3) {
++		if (chip_prepare()) {
++			printf("SWEET WIFI: W2b prep DONE: the chip is prepared and back in PBL\n");
++		} else {
++			printf("SWEET WIFI: W2b prep failed\n");
++		}
++	}
+ }

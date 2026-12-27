@@ -1,4 +1,16 @@
-# 下一次开工（刷新于 2026-12-27 20:24）
+# 下一次开工（刷新于 2026-12-27 21:06）
+
+## 最新（12-27 21:06）：**0167 CI 成功（k52: run 52111158935 SUCCESS，xnu-kernel artifact 17977233828 / 61,163,363 B）；正在构建 m7bw；0168（W2b prep）已提交等 CI；用户仍在 TWRP**
+- 0168（W2b prep）提交：`xnu/patches/0168-sweet-wifi-w2b-prep.patch`（19,599 B）、notes/next-session.md、notes/M10-wifi-w2b-plan.md；提交后查 CI（`logs\wait-0168.log` 或 gh-commit 输出无 run id，用 api 查最新 run）。
+- `tools\build-m7bw.ps1` 已填 artifact 17977233828 / 61163363；后台 job **pwsh-97d08da11c0b46cb** 在跑（logs\build-m7bw.log）。建好后立即 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\round29w3.ps1`（用户在 TWRP，将立刻 boot m7bw 测 0166：音量键/息屏 + W2a 回归）。该脚本会杀旧 capture（无）并等新 capture 完成。
+- 0168 CI 成功得 k53 → 写 `tools\build-m7bx.ps1`（extra 末尾 `sweet_wifi=3`，其余同上）+ `tools\round29w4.ps1`（仿 round29w3，boot m2-m7bx.img，capture root29w4）测 `chip_prepare()`；注意 0168 未编译验证过（本地无 SDK），若 CI 报编译错按 append-only 加 0169 修。
+
+## 最新（12-27 21:02）：**0167（delay 头文件）CI 进行中；已生成但未提交 0168（W2b prep：chip 准备序列）；用户现在在 TWRP**
+- 用户 m31019（20:56）「进twrp了」——当前 `adb devices` 见 `7a9ba189 recovery`。等 0167 CI（run 52111158935，20:56:24 起 in_progress）成功 → 下载 kernel artifact → 填 `tools\build-m7bw.ps1` 的 ART 占位 → 跑 `powershell -File tools\build-m7bw.ps1`（k52=0166/0167 + W2a，boot 镜像 m2-m7bw.img）→ 跑 `tools\round29w3.ps1`（用户还在 TWRP 就会立刻 reboot bootloader → fastboot boot m7bw → capture root29w3）验证 ②息屏/③音量上键（0166 锁+去抖）。若 0167 CI 失败看 logs\wait-0167.log 尾部（`RUN=… FAILURE`）与 job 日志。
+- **0168-sweet-wifi-w2b-prep.patch 已生成未提交**（.tmp\mk0168.py；x158 树 `/root/work/x158/xnu/bsd/dev/sweet_wifi.c` 1265 行、orig 备份 `/root/work/x158/orig-0168/sweet_wifi.c`、副本 research/wifi-gen/sweet_wifi.c；补丁 19,599 B 419 行，只改 sweet_wifi.c，dry-run OK，新增 `#define MHI_CTRL 0x38`、`BHI_INTVEC 0x20`）。内容：照 apollo_pcie.c 1059–1430 搬来 `chip_prepare()`（BAR 窗口 0x310c/0x80000 读写、ltssm 0x1e081b0=0x111、hot_rst、清中断、qfprom pwr、fix_l1ss、清 vector、清 dbg、SoC global reset、MHI reset、link/BAR/command 恢复、等 MHI_VER、ASPM off、BHIe RX 清 0、EE 校验 PBL/PTHRU/EDL/AMSS、SYS_ERR reset、BHI INTVEC 0），`sweet_wifi_hold()`/boot-arg `sweet_wifi_pause`（暂停 ms，默认 0）；`sweet_wifi_init` 新 stage 语义：**>=3 跑 W2b prep**（W1→W2a→chip_prepare，成功打印 `SWEET WIFI: W2b prep DONE: the chip is prepared and back in PBL`，失败 `SWEET WIFI: W2b prep failed`）。
+- **注意 commit 顺序/CI concurrency**：0168 暂不能提交，否则会取消正在跑的 0167 CI（xnu.yml 用 concurrency 取消旧 run）。等 0167 run 完成、artifact 下完后再提交 0168（gh-commit-files.ps1：0168 patch + notes），等新 CI 得 k53 → 仿 build-m7bw.ps1 写 build-m7bx.ps1（extra 用 `sweet_wifi=3`）→ round29w4.ps1（boot m7bx，capture root29w4）。
+- W2b 后续（做完 prep 之后）：W2b 第二半 = SMMU stream 0x1c01 + amss.bin 前 0x80000 经 BHI 载入（apollo_pcie.c 797–941、943–1057、1513–1657）；固件来源问题：apollo 用 `hakios_image_file("fw","amss.bin")` 从 /dev/md%d 小镜像读，PDRM00 无此机制，需设计（root 镜像文件 vnode 读，或嵌进内核/payload）。W2b 全部（含 first_stage BHI 载入）之后才是 W2c（MHI rings/BHIe，apollo 1659–2266）。W2b/W2c 需要 `w2c_msi_setup()`（apollo 1718–1725：MSI doorbell 0x17a10000+GICD_SETSPI 0x40，INTID 800，3 vectors；可在 W2b 时跳过先看 BHI 是否走轮询——apollo first_stage 里 `if (chip_prep) w2c_msi_setup()` 失败不致命）。
+- 手机：20:22 由 round29w2 自动 boot m7bv（W1+W2a 全过，见下），用户 20:56 进 TWRP；旧 capture root29w2 已于 20:38:17 结束。无其它 job。
 
 ## 最新（12-27 20:24）：**root29 录音修复用户实测通过（录了 2min12s 没停）；0166 CI 进行中；手机已 boot m7bv，W1 + W2a 全过；下一步 WiFi W2b（BHI 载 AMSS）**
 - **root29 确认**：用户 m30889「录了2min12s没停，应该是修好了」——去掉遗留 rectest launchd job 的 root29 镜像（1692? 不，root29.img md5 6768b01e…）有效，①录音长时连续可用。用户 m30890「我进twrp了」。
