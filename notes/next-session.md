@@ -1,3 +1,12 @@
+# 下一次开工（刷新于 2026-12-27 16:57）
+
+## 最新（12-27 16:57）：**udid-version=2 生效！root28 启动 display on 从 ~14.5 min 降到 ~90 s**；录音在 root28 也正常
+- 时间线：16:54:19 用户进 TWRP（adb recovery）→ round28 自动 `adb reboot bootloader` → 16:54:28 `fastboot boot m2-m7bt.img` 成功（k49+0163，ADT /product/udid-version=2）→ 16:55:1x 串口 COM13 出日志 → **16:55:5x `SWEET FB: display on`（serial-root28.txt L3007，约 boot 后 ~90 s；对比 root13/26/27 为 ~838–880 s）**。sweetsample 的 SMP 采样在 root28 未出现（因为已经不需要等，lsd/SpringBoard 很快通过；此前首现于 ~65 s）。`logs/serial-root28.txt` 增长中（16:56:35 已 4304 行），capture job `pwsh-96ce1b1e88234e2b` 仍在（2700 s ≈ 17:39 结束）。
+- 用户开机后约 16:56 立刻打开 VoiceMemos 录音：vmhook 链正常（`prepareToCaptureToCompositionAVURL` L3951、`openAudioFile` L3974 返回非 nil、`_prepareWithRecordingEngine` L4008、`installTapOnBus` L4016、`_playStartRecordingSoundEffectThenStartRecording` L4023、`_startRecordingWithController -> 0 (nil)` L4025、`setRecordingError:(nil)` L4027），`sweet mic: iOS records (1)` L4029，`SWEET Sandbox: issued SWEET.sbx.245.4 for com.apple.mediaserverd.read-write` L3911；mic 持续出 `sweet mic: second N: 48000 frames (50 periods...), level -53.1 dBFS` / `sweet mic: a second without samples: 0 periods back`（≈L4225-4234），`hakios: audio: the microphone's first samples, 0.14 s after the input started` L4194 → 端到端录音工作正常。`SWEET SPEAKER: TFA 0x35 on` 也正常。
+- 验证：m7bs payload 的 ADT udid-version=01000000，m7bt 为 02000000；/chosen chip-id=0x8015、unique-chip-id=0x01630f5f0a00c0de 不变。**结论：慢启动根因 = ADT udid-version=1 导致 libMobileGestalt UDID 计算等 WifiAddress/IONetworkController 超时；改 2 走 ChipID-ECID 解决**。此结论与 UniXNU zizhan 先例完全一致。
+- 后续待办：① 等用户反馈实际开机/亮屏速度 & 桌面可用性（root28 是否还有其它副作用，如新 UDID 影响）；② 告一段落后可做下一个目标：③ 音量上键 GPIO6 卡 0（0161 日志已有，0163 无关）；② 息屏偶发失效；⑤ WiFi/BT/相机/GPU/传感器/振动；⑥ 交付刷机包（把 ADT udid-version=2 固化进最终包 + 文档）。
+- 状态：手机当前跑 root28（m7bt），adb 空（iOS 里）；capture 进行中至 ~17:39，可待其结束后关/留。repo 最新提交 03e2deeb 已含 m7bt/round28/mkadt/ADT（未含本次 notes 更新，待提交）。
+
 # 下一次开工（刷新于 2026-12-27 14:18）
 
 ## 最新（12-27 14:18）：root27 预建 mobilegestaltcache 容器无效（仍 ~14 min）；查上游先例得修法 = ADT `/product` `udid-version` 1→2；已出 m2-m7bt.img，等用户进 TWRP 后 round28 自动 boot
