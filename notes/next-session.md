@@ -1,6 +1,10 @@
 # 下一次开工（刷新于 2026-12-27 22:23）
 
-## 最新（12-27 22:23）：**0168（W2b prep）+0169（按键兜底）CI SUCCESS（run 52119268149；xnu-kernel artifact 17981006564 / 61,198,682 B，xnu-buildtree 17979959716）→ 已填 `tools\build-m7by.ps1` 并后台构建 k54/m7by（job pwsh-0839fff4f9344c29，logs\build-m7by.log）；手机当前无 adb（root29w4 运行中），待用户进 TWRP 时跑 `tools\round29w5.ps1`（boot m2-m7by.img，extra sweet_wifi=3，capture root29w5 1800 s）**
+## 最新（12-27 22:28）：**m7by（k54=0166+0167+0168 prep+0169）已建好（`port\pdrm00\shim\m2-m7by.img` 89,565,632 B，md5 **ADCCB40E17ACA1514D15E3759E588249**，payload-m7by.bin 16,838,832 B）；手机仍无 adb（root29w4 运行中）；`tools\round29w5.ps1` 就绪待用户进 TWRP 后跑。0170（W2b BHI first stage）此时提交，CI 跑 k55（含 0168/0169/0170）**
+- round29w5.ps1：TWRP adb → reboot bootloader → fastboot boot m2-m7by.img → capture root29w5 1800 s。测点同上（`W2b prep DONE` / 0169 兜底 / 电源键息屏）。
+- 0170 CI 成功后 → 新建 `tools\build-m7bz.ps1`（仿 build-m7by.ps1：k55、artifact 换新、mk-touch3.sh m7bz、extra sweet_wifi=4、产物 m2-m7bz.img）+ `tools\round29w6.ps1`（仿 round29w5.ps1：boot m2-m7bz.img、capture root29w6）→ 测 `SWEET WIFI: W2b DONE` / `W2b failed`。若 0170 编译错，按 append-only 加 0171 修后再建。
+
+## 旧（12-27 22:23）：**0168（W2b prep）+0169（按键兜底）CI SUCCESS（run 52119268149；xnu-kernel artifact 17981006564 / 61,198,682 B，xnu-buildtree 17979959716）→ 已填 `tools\build-m7by.ps1` 并后台构建 k54/m7by（job pwsh-0839fff4f9344c29，logs\build-m7by.log）；手机当前无 adb（root29w4 运行中），待用户进 TWRP 时跑 `tools\round29w5.ps1`（boot m2-m7by.img，extra sweet_wifi=3，capture root29w5 1800 s）**
 - 构建完成后查 `port\pdrm00\shim\m2-m7by.img` md5；测点：`SWEET WIFI: W2b prep DONE`（或 failed 看日志）、音量上键按住 5 s 后 0169 兜底 `sweet keys: … stuck … treated as released`（实际打印文字以源码/日志为准）+ HID 0xe9 up、电源键息屏恢复（`SWEET AKS: SpringBoard sel 26/27` + `SWEET BACKLIGHT: level … -> 0` + `SWEET FB: display off`）。
 - 0170（W2b BHI first stage，patch 2,671,087 B，x158 已应用 + research/wifi-gen/sweet_wifi.c 同步；未提交）等 m7by 验证过 0168/0169 后再提交 → CI → 新建 `tools\build-m7bz.ps1`（k55/m7bz，extra 同 w5）→ `round29w6.ps1` 测 `BHI first stage DONE`。
 - 提醒：提交 xnu/patches 会触发 CI 且 concurrency 会取消在跑 run；wait-run-retry.ps1 已改成“有别的 xnu run 在跑就只等不 dispatch”（commit 6a5dea43）。
