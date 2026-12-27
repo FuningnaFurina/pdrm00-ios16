@@ -1,6 +1,13 @@
-# 下一次开工（刷新于 2026-12-27 22:23）
+# 下一次开工（刷新于 2026-12-27 23:11）
 
-## 最新（12-27 22:28）：**m7by（k54=0166+0167+0168 prep+0169）已建好（`port\pdrm00\shim\m2-m7by.img` 89,565,632 B，md5 **ADCCB40E17ACA1514D15E3759E588249**，payload-m7by.bin 16,838,832 B）；手机仍无 adb（root29w4 运行中）；`tools\round29w5.ps1` 就绪待用户进 TWRP 后跑。0170（W2b BHI first stage）此时提交，CI 跑 k55（含 0168/0169/0170）**
+## 最新（12-27 23:11）：**0170（W2b BHI first stage）CI SUCCESS（run 52122916145 attempt 3；xnu-kernel artifact 17983167216 / 61,844,383 B，buildtree 17983221937）；已填 `tools\build-m7bz.ps1` 并后台构建 k55/m7bz（job pwsh-2b9ca8922236434d，logs\build-m7bz.log）**
+- 0170 栈：0166 SPMI 锁、0167 delay 头、0168 W2b prep、0169 按键兜底、0170 W2b BHI first stage（amss20.bin 首 0x80000 嵌内核 `bsd/dev/sweet_wifi_amss.h` 2.6 MB；patch 2,671,087 B，blob 840d85ae，commit accb15d5）。
+- CI 饥饿经过：attempt 1（22:29 起）与 attempt 2（22:45 rerun）都是排队 15 min 无 runner 被 GitHub 自动 cancelled（runner=''、steps=0）；attempt 3（23:01 rerun）23:03 in_progress → 23:10 SUCCESS。watcher 已结束。策略：排到 15 min 被取消就 rerun（watcher 已自动处理）；**绝不能在其他 xnu run 活跃时 workflow_dispatch**。
+- 手机至今无 adb（root29w4「m7bx=k53：0166+0167+W1+W2a」运行中，21:35:04 起；capture root29w4 已于 22:05 结束）。用户还没进 TWRP。
+- 待用户进 TWRP：先 `tools\round29w5.ps1`（boot **m7by**=k54: 0168+0169，extra sweet_wifi=3；看 `SWEET WIFI: W2b prep DONE` 或 `W2b prep failed`、0169 音量键 5 s 兜底 + 电源键息屏恢复）；m7by 通过后再 `tools\round29w6.ps1`（boot **m7bz**=k55: 0170，extra sweet_wifi=4；看 `W2b prep DONE` → `SWEET WIFI: W2b DONE` 或 `W2b failed`）。m7by 镜像 md5 **ADCCB40E17ACA1514D15E3759E588249**（89,565,632 B）。若 m7bz 编译/运行失败：编译错按 append-only 加 0171；运行错看串口 `sweet wifi: W2b:` 行。
+- 后续（W2c：MHI ready/init + BHIe 下载全量 AMSS）计划见 `notes/M10-wifi-w2c-plan.md`。
+
+## 旧（12-27 22:28）：**m7by（k54=0166+0167+0168 prep+0169）已建好（`port\pdrm00\shim\m2-m7by.img` 89,565,632 B，md5 **ADCCB40E17ACA1514D15E3759E588249**，payload-m7by.bin 16,838,832 B）；手机仍无 adb（root29w4 运行中）；`tools\round29w5.ps1` 就绪待用户进 TWRP 后跑。0170（W2b BHI first stage）此时提交，CI 跑 k55（含 0168/0169/0170）**
 - round29w5.ps1：TWRP adb → reboot bootloader → fastboot boot m2-m7by.img → capture root29w5 1800 s。测点同上（`W2b prep DONE` / 0169 兜底 / 电源键息屏）。
 - W2c（PBL→SBL→AMSS mission mode，MHI 初始化 + BHIe 下载全量 AMSS）预研笔记见 `notes/M10-wifi-w2c-plan.md`（apollo_pcie.c 1659–2266 摘要、常量、实施步骤）。
 - 0170 CI：run 52122916145 attempt 1 排队 ~15 min 无 runner 被 GitHub 自动取消（job 161171734243 cancelled、runner=''、steps=0）；22:45 手动 rerun → attempt 2 queued；watcher job **pwsh-03f30952669841ee**（logs\wait-run-52122916145.log）会在再次 starvation 时自动 rerun（最多 10 次）并最终输出 ART 行。成功后 → 填 `tools\build-m7bz.ps1` 占位 `ART_ID_0170`/`ART_SIZE_0170`（已写好：k55、mk-touch3.sh m7bz、extra 含 sweet_wifi=4、产物 m2-m7bz.img）+ 跑 `tools\round29w6.ps1`（已写好：boot m2-m7bz.img、capture root29w6）→ 测 `SWEET WIFI: W2b DONE` / `W2b failed`。若 0170 编译错，按 append-only 加 0171 修后再建。
