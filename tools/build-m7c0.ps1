@@ -1,5 +1,5 @@
 # Build k56 (xnu 0171: sweet_wifi W2c = MHI ready/M0 + BHIe full AMSS) and boot image m7c0.
-# Downloads xnu-kernel artifact ART_ID_0171 (size ART_SIZE_0171) -> research\artifacts\k56\x, WSL mk-touch3.sh m7c0
+# Downloads xnu-kernel artifact 17986012163 (size 65929471) -> research\artifacts\k56\x, WSL mk-touch3.sh m7c0
 # (sweetusb/adsp/sound/mic/mic_path + sweet_wifi=5), Windows python make-r3-image.py -> port\pdrm00\shim\m2-m7c0.img.
 # Log: logs\build-m7c0.log
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,7 @@ Set-Location $root
 $log = 'logs\build-m7c0.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0171'; $size = 'ART_SIZE_0171'
+$art = '17986012163'; $size = '65929471'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k56'
 New-Item -ItemType Directory -Force $dest | Out-Null
