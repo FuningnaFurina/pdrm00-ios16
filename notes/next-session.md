@@ -1,6 +1,12 @@
-# 下一次开工（刷新于 2026-12-27 23:11）
+# 下一次开工（刷新于 2026-12-27 23:27）
 
-## 最新（12-27 23:11）：**0170（W2b BHI first stage）CI SUCCESS（run 52122916145 attempt 3；xnu-kernel artifact 17983167216 / 61,844,383 B，buildtree 17983221937）；已填 `tools\build-m7bz.ps1` 并后台构建 k55/m7bz（job pwsh-2b9ca8922236434d，logs\build-m7bz.log）**
+## 最新（12-27 23:27）：**m7by（k54：0168 W2b prep + 0169 按键兜底）已在手机 boot 成功（23:24:22）：W1 PASS → W2a PASS → `SWEET WIFI: W2b prep DONE: the chip is prepared and back in PBL` → display on（日志 L3073，约 boot+88 s）**
+- 串口日志 `logs\serial-root29w5.txt`（23:24:22 起，capture 1800 s，job pwsh-82cf4e1da1614538 运行中）。
+- W2b prep 细节全部成功：prep before PCI id 0x110117cb command 0x6 BAR0 0:0x60300004；TCSR_SOC_HW_VERSION 0x400a0200；ltssm 0x111；pcie_hot_rst 0x10；wlaon qfprom pwr ctrl 0x2（清 VDD4BLOW）；SYSCLK_EN_SEL=0x10；OSC_DTCT_CONFIG1=0x2/2 0x52/4 0xff；Q6 cookie/warm_sw_entry 0；global reset done（PCIE_SOC_GLOBAL_RESET 读 0x4）；reset 后 MHISTATUS 0xff04，写 MHICTRL_RESET → 0 ms 后 MHI version 0xdeadbeef，BAR0 0x60300004；link_ctl 0（L0s/L1 off）；EE 0 PBL、MHI state 0、BHI +0x100、BHIe +0x224；done：MHISTATUS 0、MHICTRL 0、BHI status 0。
+- 开机到 display on ~88 s（udid-version=2 修复效果保持）；当前 iOS 桌面运行中，尚无按键事件（`SWEET KEYS: key=` 未出现）。待用户测试：按住音量上键 ≥5 s 看 0169 兜底（`sweet keys: …` + HID 0xe9 up）、电源键息屏恢复（`SWEET AKS: SpringBoard sel 26/27` + `SWEET BACKLIGHT: level … -> 0` + `SWEET FB: display off`）。
+- 下一步：等用户确认按键/息屏 OK 后进 TWRP → 跑 `tools\round29w6.ps1`（boot m7bz=k55: 0170 BHI first stage，extra sweet_wifi=4；看 `W2b prep DONE` → `SWEET WIFI: W2b DONE` 或 `W2b failed`）。
+
+## 旧（12-27 23:11）：**0170（W2b BHI first stage）CI SUCCESS（run 52122916145 attempt 3；xnu-kernel artifact 17983167216 / 61,844,383 B，buildtree 17983221937）；已填 `tools\build-m7bz.ps1` 并后台构建 k55/m7bz（job pwsh-2b9ca8922236434d，logs\build-m7bz.log）**
 - 0170 栈：0166 SPMI 锁、0167 delay 头、0168 W2b prep、0169 按键兜底、0170 W2b BHI first stage（amss20.bin 首 0x80000 嵌内核 `bsd/dev/sweet_wifi_amss.h` 2.6 MB；patch 2,671,087 B，blob 840d85ae，commit accb15d5）。
 - CI 饥饿经过：attempt 1（22:29 起）与 attempt 2（22:45 rerun）都是排队 15 min 无 runner 被 GitHub 自动 cancelled（runner=''、steps=0）；attempt 3（23:01 rerun）23:03 in_progress → 23:10 SUCCESS。watcher 已结束。策略：排到 15 min 被取消就 rerun（watcher 已自动处理）；**绝不能在其他 xnu run 活跃时 workflow_dispatch**。
 - 手机至今无 adb（root29w4「m7bx=k53：0166+0167+W1+W2a」运行中，21:35:04 起；capture root29w4 已于 22:05 结束）。用户还没进 TWRP。
