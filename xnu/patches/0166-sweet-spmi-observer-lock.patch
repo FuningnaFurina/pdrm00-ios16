@@ -1,0 +1,196 @@
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -8,6 +8,13 @@
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/*
++ * 0166: the PMIC arbiter's observer block is shared: the key reader (sweet_keys.c) and this
++ * battery reader both issue transfers through it. One transfer at a time, or the arbiter drops
++ * one and its answer can be taken for the other's. Every whole transfer is made under this lock.
++ */
++void sweet_spmi_bus_lock(void);
++void sweet_spmi_bus_unlock(void);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -8,8 +8,8 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <kern/locks.h>
+ #include <machine/machine_routines.h>
+-#include <IOKit/IOLocks.h>
+ #include "sweet_spmi.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -20,7 +20,8 @@
+ #define SP_NO_APID 0xffffu
+ 
+ static vm_offset_t sp_core, sp_obs, sp_cfg;
+-static IOLock *sp_lock;
++static LCK_GRP_DECLARE(spmi_lck_grp, "sweet-spmi");
++static LCK_SPIN_DECLARE(spmi_bus_lock, &spmi_lck_grp);
+ static unsigned sp_count;
+ static bool sp_attempted, sp_ready;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+@@ -51,6 +52,18 @@
+ 	return found;
+ }
+ 
++void
++sweet_spmi_bus_lock(void)
++{
++	lck_spin_lock(&spmi_bus_lock);
++}
++
++void
++sweet_spmi_bus_unlock(void)
++{
++	lck_spin_unlock(&spmi_bus_lock);
++}
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -58,10 +71,6 @@
+ 		return sp_ready ? 0 : -1;
+ 	}
+ 	sp_attempted = true;
+-	sp_lock = IOLockAlloc();
+-	if (!sp_lock) {
+-		return -1;
+-	}
+ 	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
+ 	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
+ 	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
+@@ -98,10 +107,10 @@
+ 	if (!sp_ready || !out || !allowed || addr > 0xffffu) {
+ 		return -1;
+ 	}
+-	IOLockLock(sp_lock);
++	sweet_spmi_bus_lock();
+ 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
+-		IOLockUnlock(sp_lock);
++		sweet_spmi_bus_unlock();
+ 		return -1;
+ 	}
+ 	unsigned off = 0x80u * apid;
+@@ -113,11 +122,11 @@
+ 		uint32_t status = sp_rd(sp_obs, off + 0x08u);
+ 		if (status & 1u) {
+ 			if (status & 0x0eu) {
+-				IOLockUnlock(sp_lock);
++				sweet_spmi_bus_unlock();
+ 				return -1;
+ 			}
+ 			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
+-			IOLockUnlock(sp_lock);
++			sweet_spmi_bus_unlock();
+ 			return 0;
+ 		}
+ 		delay(1);
+@@ -125,7 +134,7 @@
+ 	sp_poisoned[apid] = true;
+ 	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
+ 	    sid, addr, apid);
+-	IOLockUnlock(sp_lock);
++	sweet_spmi_bus_unlock();
+ 	return -1;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -24,6 +24,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include "sweet_spmi.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -73,26 +74,30 @@
+ static bool
+ keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
+ {
++	bool ok = false;
+ 	if (apid == KEYS_NO_APID) {
+ 		return false;
+ 	}
+ 	uint32_t off = 0x80u * apid; /* obs + EE(0)*0x10000 */
+ 	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
++	/* 0166: one transfer through the observer block at a time (see sweet_spmi.h). */
++	sweet_spmi_bus_lock();
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)(keys_obs + off) = cmd; /* EXT_READL, one byte */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	for (unsigned i = 0; i < 1000; ++i) {
+ 		keys_last_status = keys_rd(keys_obs, off + 0x08u);
+ 		if (keys_last_status & 1u) {
+-			if (keys_last_status & 0x0eu) {
+-				return false;
++			if (!(keys_last_status & 0x0eu)) {
++				*out = (uint8_t)keys_rd(keys_obs, off + 0x18u);
++				ok = true;
+ 			}
+-			*out = (uint8_t)keys_rd(keys_obs, off + 0x18u);
+-			return true;
++			break;
+ 		}
+ 		delay(1);
+ 	}
+-	return false;
++	sweet_spmi_bus_unlock();
++	return ok;
+ }
+ 
+ 
+@@ -157,6 +162,8 @@
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
++	int last[3] = {0, 0, 0};                /* the look before this one */
++	bool live[3] = {false, false, false};   /* released has been seen: the input is believed */
+ 	unsigned errors = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -209,12 +216,31 @@
+ 		} else {
+ 			errors = 0;
+ 		}
++		/* 0166: a key has changed when two looks in a row say so; a key that reads as
++		 * held before it has ever been seen released is not believed. */
+ 		for (int k = 0; k < 3; ++k) {
+-			if (ok[k] && now[k] != state[k]) {
+-				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio=%#x gpio2=%#x\n",
+-				    k, state[k], pon, gpio, gpio2);
+-				sweet_hid_key(k, state[k]);
++			if (!ok[k]) {
++				continue;
++			}
++			if (now[k] != last[k]) {
++				last[k] = now[k];
++				continue;
++			}
++			if (now[k] == 0) {
++				if (!live[k]) {
++					live[k] = true;
++				}
++				if (state[k] != 0) {
++					state[k] = 0;
++					printf("SWEET KEYS: key=%d down=0 pon=%#x gpio=%#x gpio2=%#x\n",
++					    k, pon, gpio, gpio2);
++					sweet_hid_key(k, 0);
++				}
++			} else if (live[k] && state[k] != 1) {
++				state[k] = 1;
++				printf("SWEET KEYS: key=%d down=1 pon=%#x gpio=%#x gpio2=%#x\n",
++				    k, pon, gpio, gpio2);
++				sweet_hid_key(k, 1);
+ 			}
+ 		}
+ 		keys_wait();

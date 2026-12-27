@@ -1,4 +1,14 @@
-# 下一次开工（刷新于 2026-12-27 19:55）
+# 下一次开工（刷新于 2026-12-27 20:07）
+
+## 最新（12-27 20:07）：**②息屏失效/③音量上键卡 0 诊断：SPMI observer 竞争假说 → 新补丁 0166（共享锁 + 去抖/未释放不信）已写好，待提交→CI**
+- 证据：`logs\serial-*.txt` 中 `SWEET KEYS: read error … arb-status=0x9`（0x9=DONE|DROPPED：m7aj×2、m7al×1、m7an、m7au2×6、m7bj、root10、root12、root13、root17、root20、root25×2、root27、root8 等）证实 PMIC arbiter 丢过传输；`sweet_keys.c`（keys_read）与 `sweet_spmi.c`（sweet_spmi_read，电池/充电）都经同一 EE0 observer 块（0x0e600000，+0x80*apid）发起 SPMI 读，**前者无任何锁**、后者只用自身 IOLock → 并发时 arbiter drop 或数据串台。异常读数（gpio=0x95/0x8a/0xe8/0x2c/…、pon=0x47/0x95/cb/…）与卡键（m7ah L6702、m7ai L5484、m7ak L3814、m7al L8277、m7as L4626、m7bb L5565、m7ae L9471：key=1 down=1 长期不退，期间 gpio 一直 0；m7al L8275 见 gpio=0x95 才 down=0）及息屏失效（m7ah/m7al/m7as 整段无 `SWEET FB: display off`，key=0 按下/松开照常 log）同批 boot 共现。
+- 先例：`/root/work/hakios-apollo/xnu/files/bsd/dev/hakios.buttons.c`（POCO X5 Pro/redwood）注释明确：observer 每次只能一个传输（two at once the arbiter drops one），用 LCK_SPIN 包住 spmi_read；状态位 DONE=1/FAILURE=2/DENIED=4/DROPPED=8；2 次连续采样去抖；未见 released 前不信 pressed。
+- 0166 补丁 `xnu/patches/0166-sweet-spmi-observer-lock.patch`（5,458 B，196 行；改 bsd/dev/sweet_spmi.h、sweet_spmi.c、sweet_keys.c；GNU diff 生成，`patch -p1 --dry-run` 正/反 OK、applied copy 与树一致）：
+  * sweet_spmi.h/c：导出 `sweet_spmi_bus_lock()`/`sweet_spmi_bus_unlock()`（`static LCK_GRP_DECLARE(spmi_lck_grp,"sweet-spmi"); static LCK_SPIN_DECLARE(spmi_bus_lock,&spmi_lck_grp)`），去掉 `IOLock *sp_lock`/`IOKit/IOLocks.h`，sweet_spmi_read 全程持 spin lock（各返回与超时路径都解锁）；
+  * sweet_keys.c：`#include "sweet_spmi.h"`；keys_read 把命令写入→轮询→读 data 整段包在 sweet_spmi_bus_lock()/unlock() 用 ok 统一出口；keys_thread 加 `last[3]`（连续两次相同才算变化）与 `live[3]`（见到连续 released=0 后该键才被相信；启动时已按住不报 down）。日志格式 `SWEET KEYS: key=%d down=%d pon=%#x gpio=%#x gpio2=%#x` 不变。
+  * x158 树已改（原始 3 文件备份在 `/root/work/x158/orig-0166/`）；生成脚本 `.tmp\mk0166.py`（不提交）。
+- 待办：提交 0166 + notes → 等 xnu CI 出 k52 → `mk-touch3.sh m7bw "sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=2"`（0166 默认生效，无新 boot-arg；含 W1+W2a）→ 用户进 TWRP 后：先 round29w2（boot m2-m7bv.img，验 root29 连续录音），再用 m7bw 测按键/息屏。
+- 手机：root29 运行中，无 adb；round29w2 等 TWRP（job pwsh-bdf59dc0ccd14aa6）；旧 round29w1 job 已 kill。
 
 ## 最新（12-27 19:55）：**0165 CI 成功 → k51 建好：`m2-m7bv.img`（sweet_wifi=2，含 W1+W2a）md5 4E3AFC2F4323CA902BC02171DCE21478；round29w2.ps1（等 TWRP，job pwsh-bdf59dc0ccd14aa6）取代 W1-only 的 round29w1 待命**
 - 0165（8d7c27f3，BASE 6eaf48fc）CI run 52102655638 attempt1 SUCCESS：xnu-kernel artifact 17973183073 61,163,454 B（buildtree 17972769205）；下载时 part0 偶发卡在 6.4 MB → 手动 curl 续传补 174,328 B 拼齐（zip 61,163,454 B）；解包 `research\artifacts\k51\x\kernel.development.sweet` 17,426,960 B sha256 6701c7cd7b22b388ca0776bec9c83e08f543d260e3c96d63dce8111bdb12259e md5 E0A8AACC8514A5B8C76799F1264F7B78（SHA256SUMS 一致）。
