@@ -1,3 +1,16 @@
+# 下一次开工（刷新于 2026-12-27 17:22）
+
+## 最新（12-27 17:22）：**录音自动停止的元凶已定位 = root25 遗留的 launchd 测试作业 `com.hakios.rectest`（rectest_ent avw 循环每 ~10 s 激活 PlayAndRecord AVAudioSession 打断录音）**；已造好 clean 镜像 **root29**（去 job/去 rectest），等用户进 TWRP 后刷
+- 用户 m29672 反馈：开机「挺快」，但「录音开始后会自己停下，有时候 1s，有时候几秒，最长一分钟 35s」。
+- root28 日志（`logs/serial-root28.txt`）证据：`vmhook: VMAudioRecorderImp setCurrentState:4`（录音被打断结束）紧跟在 `rectest ent [N]: avw: [root] session setCategory: 1` / `setActive: 1` / `recorder recordForDuration 1.0` 之后；录音停止日志 `hakios: audio: stopped after 105.98 s` + `sweet mic: iOS's recording 1 ended after 106.0 s` 也在同一时刻。root28 跑的还是 root27 镜像（root25 起带 launchd 作业 `com.hakios.rectest`：`ProgramArguments ['/usr/bin/rectest_ent','90','150','avw']`，RunAtLoad；每 boot 150 s 起、循环 90 次 attempt，每次激活 PlayAndRecord AVAudioSession + 录 1 s，间隔 ~10 s）→ 打断/抢走 VoiceMemos 录音；用户第二次 startRecording 后 ~2 s 同样被杀（vmhook state 4）。**不是 HAL/麦克风问题，也不是录音引擎问题。**
+- 修法（离线已完成）：**root29 = root25.img 去掉 rectest 测试作业与二进制**。脚本 `tools\wsl\hfsvm-putroot29.sh` + `tools\wsl\putroot29-vm.sh`：
+  - launchd.plist 用 clean 版（`/root/work/ios16/launchd-clean.plist`，795221 B md5 fa3a320312231ca3ff760b4f4ab6f1ee，530 jobs）；QEMU 里 `head -c 795221 /dev/vdb > /hfs/System/Library/xpc/launchd.plist` 精确写入字节（**坑**：initramfs 无 /proc 目录，`cat /proc/cmdline` 失败→PLIST_SIZE 空→busybox `truncate -s ""` 把 plist 拉成 795648 B 坏文件；第一版 root29 因此作废重做）、chmod 644；
+  - 删 `/hfs/System/Library/LaunchDaemons/com.hakios.rectest.plist`、`/hfs/usr/bin/rectest`、`/hfs/usr/bin/rectest_ent`；保留 `/usr/lib/libvmhook.dylib`、`/Applications/VoiceMemos.app/VoiceMemos`；
+  - 结果：`D:\hackios-images\ios16-root29.img` 17,179,869,184 B **md5 6768b01e13d04f995a700eb86b866593**（17:17 复制完；QEMU 内 md5 一致、fsck OK、launchd.plist 795221 B md5 fa3a…）。
+- `tools\round29.ps1`（已写，**尚未启动**）：等 TWRP adb（480 min）→ 杀旧 capture → 刷 root29（flash-resume.py seek 0，logs\flash-root29.log）→ 设备 md5 核对 → `adb reboot bootloader` → `fastboot boot port\pdrm00\shim\m2-m7bt.img`（k49+0163，ADT udid-version=2，boot ~90 s 亮屏）→ `capture-when-present -Name root29 -MaxSecs 2700` → `logs\serial-root29.txt`；运行日志 `logs\round29.log`。
+- 下一步：起 round29 后台（等用户进 TWRP，保持 USB；用户需被告知进 TWRP）→ 用户开 VoiceMemos 连续录音，验证再无 `rectest ent`/`setCurrentState:4` 打断、录音可连续 >1–2 min；然后更新 notes/提交脚本（hfsvm-putroot29.sh、putroot29-vm.sh、round29.ps1、notes）。之后可继续：②息屏偶发失效 / ③音量上键 GPIO6 卡 0 / ⑤WiFi/BT/相机/GPU/传感器/振动 / ⑥交付刷机包（把 ADT udid-version=2 与 clean root 镜像固化进最终包+文档）。
+- 其它：round28 capture job `pwsh-96ce1b1e88234e2b` 仍在跑到 ~17:39（round29 启动后会先杀旧 capture）；round28 `logs\serial-root28.txt`（~13,572 行 @17:06）里含用户首次/二次录音的完整证据。
+
 # 下一次开工（刷新于 2026-12-27 16:57）
 
 ## 最新（12-27 16:57）：**udid-version=2 生效！root28 启动 display on 从 ~14.5 min 降到 ~90 s**；录音在 root28 也正常
