@@ -2,7 +2,8 @@
 
 ## 最新（12-27 19:34）：**0164 CI 成功（run 52098057304 attempt 2；artifact 17973227009 xnu-kernel 61,177,438 B）→ k50 内核 17,426,752 B sha256 ea37d5bd… md5 D9D3EA7E… → payload-m7bu.bin 16,821,744 B（cmdline 含 sweet_wifi=1、sweet_mic=4 已校验）→ `port\pdrm00\shim\m2-m7bu.img` 89,545,152 B md5 DE1E3D4D1D7FB6A4BC5D53E4A0C09A64（0164 sweet_wifi=1 W1 探针）；等用户进 TWRP 后 round29w1.ps1 自动 boot m7bu 验证**
 - `tools\build-m7bu.ps1`（已填 17973227009/61177438；日志 logs\build-m7bu.log；kernel sha256 ea37d5bdef6cdd4381cf43e6cd9cc6e8e0d5cd62f580d60475777a3547e3153b md5 D9D3EA7E95608DA9D08573628077C720；payload 16,821,744 B）。
-- `tools\round29w1.ps1` 就绪：等 TWRP adb（≤480 min）→ 杀旧 capture → `adb reboot bootloader` → `fastboot boot port\pdrm00\shim\m2-m7bu.img` → `capture-when-present.ps1 -Name root29w1 -MaxSecs 900` → `logs\serial-root29w1.txt`；脚本日志 `logs\round29w1.log`。启动：后台 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\round29w1.ps1 *> logs\round29w1-run.log`。
+- **19:34 已启动后台任务 `pwsh-7ef58897188c4338`**：`tools\round29w1.ps1`（等 TWRP adb ≤480 min → 杀旧 capture → `adb reboot bootloader` → `fastboot boot port\pdrm00\shim\m2-m7bu.img` → `capture-when-present.ps1 -Name root29w1 -MaxSecs 900` → `logs\serial-root29w1.txt`；日志 `logs\round29w1.log`、`logs\round29w1-run.log`）。脚本和 build-m7bu.ps1 已提交 **6d60c915**（BASE 2a7cc2fc）。
+- 预研：`notes/M10-wifi-w2-plan.md`（W2a mhi_look 摘录：BAR0 尺寸探测、iATU region1、dbi 0x20 窗口、conf+0x04、MHI/BHI 寄存器与 ee 名称；等 W1 通过再做；boot-arg 计划 `sweet_wifi=2`）。
 - 成功判据：串口出现 `SWEET WIFI: link up 17cb:1101`；失败看 `SWEET WIFI: ...` / `sweet wifi: ...` 阶段日志（RPMh TCS 状态、GDSCR、PHY 0x814 bit6、PARF/LTSSM）。验完重 boot `m2-m7bt.img` 回 root29（boot 参数 sweet_wifi 无/0 时零行为变化）。root29 仍是 clean 镜像（无 rectest）。手机现为 root29 运行中、无 adb；用户 18:03 留言「进twrp了，我接下来有事，你先把能做的做了，之后去提前研究下一个怎么修，不要停」。
 - 旧状态（19:15）：root29 采集 18:58:40 结束（ROUND29 EXIT=0，无 VoiceMemos 连续录音测试数据）。
 
