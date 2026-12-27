@@ -1,5 +1,5 @@
---- a/xnu/bsd/dev/sweet_keys.c
-+++ b/xnu/bsd/dev/sweet_keys.c
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
 @@ -164,6 +164,7 @@
  	int state[3] = {0, 0, 0};
  	int last[3] = {0, 0, 0};                /* the look before this one */
