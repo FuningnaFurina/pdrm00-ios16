@@ -1,5 +1,5 @@
 # Build k54 (xnu 0169: sweet_wifi W2b chip_prepare) and boot image m7by.
-# Downloads xnu-kernel artifact ART_ID_0169 -> research\artifacts\k54\x, WSL mk-touch3.sh m7by
+# Downloads xnu-kernel artifact 17981006564 -> research\artifacts\k54\x, WSL mk-touch3.sh m7by
 # (sweetusb/adsp/sound/mic/mic_path + sweet_wifi=3), Windows python make-r3-image.py -> port\pdrm00\shim\m2-m7by.img.
 # Log: logs\build-m7by.log
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,7 @@ Set-Location $root
 $log = 'logs\build-m7by.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0169'; $size = 'ART_SIZE_0169'
+$art = '17981006564'; $size = '61198682'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k54'
 New-Item -ItemType Directory -Force $dest | Out-Null
