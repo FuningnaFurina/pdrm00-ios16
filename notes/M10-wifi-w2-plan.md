@@ -24,3 +24,8 @@ W1 通过（`SWEET WIFI: link up 17cb:1101`）后再做本步；W2a 本身零 DM
 - 期望 ee=0 (PBL) 或 2 (AMSS) 视固件是否已被别的 loader 加载；正常刚上电 QCA6390 应为 PBL（等 W2b 下载第一个镜像）。
 - 失败无副作用：W1 quiesce 已经会拉低 PERST/WLAN_EN（若把 W2a 失败纳入 off 路径），不写 rootfs、不改手机状态；重启换回 m7bt/m7bu 即可。
 - 硬件通路只依赖 pcie0 窗口 0x60300000（DTS ranges 已确认），不涉及 SMMU/DMA（那是 W2b/W2c）。
+
+## fw 文件与后续 W2b/W3 外形（apollo 参考，12-27 19:56 记）
+- apollo 的 `devices/mi-10t/userland/firmware.sh` 把 Wi-Fi 固件装到 rootfs `root/fw/`（内核 `hakios_wifi_file(name,&size)` 读）：`amss.bin`（交 MHI）、`m3.bin`、`board-2.bin`（linux-firmware ath11k/QCA6390/hw2.0）、`regdb.bin`、`bd_j3s.elf`（手机自己的 board 文件，boot-arg `wifi_bdf_phone=1`）；测试关联网络的 `network` 文件（第一行 SSID 第二行密码，`wifi_join=1`/`wifi_station=1` 用）。
+- 我方 `research/fw-pdrm00/wifi/` 已有（ColorOS 13 提取，sha256 见 SOURCE-cos13.md）：`amss20.bin`（4,372,624 B）= amss、`m3.bin`、`bdwlan.elf`（odm）、`bdwlanu.elf`、`regdb.bin`（odm，19,348 B）、`board-2.bin`（linux-firmware），与 apollo 命名不同（amss20.bin / bdwlan.elf），接线时注意。
+- 后续（未实现）：W2b = BHI 固件搬运（apollo pcie.c 797–1659，大量；amss.bin 经 MHI/BHI 送进 chip，需 DMA 缓冲）+ W2c（1659–2835：MHI 通道、RDDM/IPCR）+ `apollo_lx.c`（ath11k + linuxkpi 的 lx 层，HakiOS wifi/ lx 代码 2000+ 行）+ `hakios.wifi.c` 的 sta/scan/join；`userland/src/init.c:203` 把 `/flash/fw` bind 到 `/fw`。
