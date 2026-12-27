@@ -2,6 +2,7 @@
 
 ## 最新（12-27 22:28）：**m7by（k54=0166+0167+0168 prep+0169）已建好（`port\pdrm00\shim\m2-m7by.img` 89,565,632 B，md5 **ADCCB40E17ACA1514D15E3759E588249**，payload-m7by.bin 16,838,832 B）；手机仍无 adb（root29w4 运行中）；`tools\round29w5.ps1` 就绪待用户进 TWRP 后跑。0170（W2b BHI first stage）此时提交，CI 跑 k55（含 0168/0169/0170）**
 - round29w5.ps1：TWRP adb → reboot bootloader → fastboot boot m2-m7by.img → capture root29w5 1800 s。测点同上（`W2b prep DONE` / 0169 兜底 / 电源键息屏）。
+- W2c（PBL→SBL→AMSS mission mode，MHI 初始化 + BHIe 下载全量 AMSS）预研笔记见 `notes/M10-wifi-w2c-plan.md`（apollo_pcie.c 1659–2266 摘要、常量、实施步骤）。
 - 0170 CI（run 52122916145，22:29 queued，watcher job pwsh-95f367aeb1194953 → logs\wait-run-52122916145.log）成功后 → 填 `tools\build-m7bz.ps1` 占位 `ART_ID_0170`/`ART_SIZE_0170`（已写好：k55、mk-touch3.sh m7bz、extra 含 sweet_wifi=4、产物 m2-m7bz.img）+ 跑 `tools\round29w6.ps1`（已写好：boot m2-m7bz.img、capture root29w6）→ 测 `SWEET WIFI: W2b DONE` / `W2b failed`。若 0170 编译错，按 append-only 加 0171 修后再建。
 
 ## 旧（12-27 22:23）：**0168（W2b prep）+0169（按键兜底）CI SUCCESS（run 52119268149；xnu-kernel artifact 17981006564 / 61,198,682 B，xnu-buildtree 17979959716）→ 已填 `tools\build-m7by.ps1` 并后台构建 k54/m7by（job pwsh-0839fff4f9344c29，logs\build-m7by.log）；手机当前无 adb（root29w4 运行中），待用户进 TWRP 时跑 `tools\round29w5.ps1`（boot m2-m7by.img，extra sweet_wifi=3，capture root29w5 1800 s）**
