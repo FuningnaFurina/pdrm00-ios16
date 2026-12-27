@@ -1,4 +1,11 @@
-# 下一次开工（刷新于 2026-12-27 21:30）
+# 下一次开工（刷新于 2026-12-27 21:51）
+
+## 最新（12-27 21:51）：**0168（W2b prep）和 0169（按键兜底）在 CI 被静默跳过——补丁头标签误写 `a/xnu/bsd/...`；已改成 `a/bsd/...` 重提（commit 8eff945e），新 CI 等 `logs\wait-0170.log`**
+- 证据：CI job 日志 `.tmp\xnu-0168-job.log`（run 52113151740）：`Skipping patch .../0168-sweet-wifi-w2b-prep.patch (already upstream, previously applied, or malformed): error: xnu/bsd/dev/sweet_wifi.c: No such file or directory`。正确格式见 0164/0165：`a/bsd/dev/sweet_wifi.c`（CI 在 dxb/xnu 根目录 `git apply -p1`）；mk0168/mk0169 生成器误用了 `a/xnu/bsd/...`。所以 m7bx（k53）只含 0166/0167（root29w4 日志确实只有 W1+W2a，无 W2b 行）。
+- 修复：`.tmp\fixpatch.py` 用 `diff -u --label a/bsd/dev/... --label b/bsd/dev/...` 从 `/root/work/x158/orig-0168/sweet_wifi.c`→`/root/work/x158/xnu/bsd/dev/sweet_wifi.c`、orig-0169→sweet_keys.c 重新生成 `xnu/patches/0168-sweet-wifi-w2b-prep.patch`（19,591 B）与 `0169-sweet-keys-stuck-gpio.patch`（1,543 B），patch -p1 dry-run 均 OK。已提交 **8eff945e**（BASE 8ef96d5b；blobs 0168 dc7d566b、0169 106cda6c）。旧 wait job pwsh-d4b60d1ab19e43e7 已杀；新 wait 已后台起（`logs\wait-0170.log`，HeadSha 8eff945e，TotalMin 180）。
+- 手机：root29w4（m7bx=k53，缺 0168/0169）21:35:04 由 fastboot boot 启动，display on；采集 `logs\serial-root29w4.txt`（1800 s，约 22:05 结束）；当前无 adb（iOS 运行中）。
+- 下一步：等新 CI SUCCESS → 取 xnu-kernel artifact id/size → 填 `tools\build-m7by.ps1` 占位 `ART_ID_0169`/`ART_SIZE_0169` → 后台跑 build-m7by.ps1（k54，含修正版 0168+0169）→ 用户进 TWRP 时跑 `tools\round29w5.ps1`（boot m2-m7by.img，capture root29w5，extra sweet_wifi=3）。预期：`SWEET WIFI: W2b prep DONE`（或 failed 看日志）；音量上键卡 5 s 后 0169 兜底打印并补 HID up；电源键恢复息屏（sel 26/27 + display off）。若 CI 编译错 → 按 append-only 加 0170。
+
 
 ## 最新（12-27 21:30）：**m7bw(k52=0166 SPMI 锁+0167) 实测：③ 音量上键卡 0 复现且读数变干净（gpio6 APID25 RT 恒 0，vin=0x00；gpio7 vin=0x01 正常）；② 息屏失效 = 卡住的音量上键 HID 0xe9 down 不释放 → 电源键被 iOS 当截图组合（sel 17 而非 26/27，无 display off）；0166 生效（无 `SWEET KEYS: read error`）；0168 CI 成功（xnu-kernel artifact 17978681112 / 61,168,769 B，run 52113151740）→ build-m7bx.ps1 已填 artifact，后台构建 k53（W2b prep）中（logs\build-m7bx.log；job pwsh-8a1c620367aa40fc）→ 建好后用户进 TWRP 时跑 `tools\round29w4.ps1`（boot m2-m7bx.img，sweet_wifi=3，capture root29w4）**
 - root29w3（`logs\serial-root29w3.txt`，21:11:28 起 1800 s，job pwsh-82fa550c90ce4ef3）：`boot-arg sweet_wifi=2`；W1 PASS（smpa6 950 HPM…GDSCR 0xf822f000、PHY PCS 0xa6、root port 17cb:010b）、`the device on the link is 17cb:1101: THE QCA6390`、W2a DONE（BAR0 0x60300000 1024KB 64-bit，MHI version 0xdeadbeef cfg 0x800080，BHI +0x100 BHIe +0x224，state 0，exec env 0 PBL），display on。
