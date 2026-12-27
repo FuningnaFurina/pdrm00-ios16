@@ -2,6 +2,8 @@
 
 2026-12-27 18:45 起草。目标：最小代价验证 PDRM00 的 PCIe0 能上电、开时钟、放 PERST、训练链路，并经 iATU 读到 QCA6390 的 vendor:device = 17cb:1101。W2a/W2b/W2c（MHI/BHI 固件加载）、ath11k-lx、wlfw、networking 都不在本步。
 
+> **状态（18:55 已实现，见 next-session.md 顶部）**：`xnu/patches/0164-sweet-wifi-w1-probe.patch`（新文件 bsd/dev/sweet_wifi.c 780 行 + bsd/conf/files + sweet_ufs.c；apollo 107–708 直接搬，W1 实际只需到 link_on 结束即 708 行，不用 1811）。boot-arg `sweet_wifi=1`（无参数零行为变化）；日志前缀 `SWEET WIFI:`/`sweet wifi:`；成功 `SWEET WIFI: link up 17cb:1101`。待提交 → CI → kernel artifact → m7bu（cmdline 追加 sweet_wifi=1）→ 用户进 TWRP 后 fastboot boot 验证。
+
 ## 0. 结论 / 要不要从零写
 - **有完整先例**：`research/ref-hakios-apollo/mi-10t/xnu/files/bsd/dev/hakios.apollo_pcie.c`（3810 行）。Mi 10T（apollo）同为 SM8250 kona。W1 = 该文件 1–1811 行 + 3515–3810 行入口结构；W2/W3 的行段不要引。
 - 相同项（可由 apollo 直接照搬）：TLMM/引脚编号（WLAN_EN=20 页 0x0f900000 + 页内偏移；PERST=79、CLKREQ=80、WAKE=81 是 TLMM north 后面的连续三页）、RPMh RSC 0x18220000 / TCS base 0xd00 / stride 672 / cmddb pa 0x80860000（我们 `SWEET RPMH: cmd-db locator=0xc3f000c pa=0x80860000 size=0x10c0` 已证实）、GCC kona 的 pcie_0 寄存器（GDSCR 0x16b004、branches 0x52008 等）、PHY 寄存器基 0x1c06000、controller PARF 0x1c00000、ATU/ELBI/DM_CORE 地址、与板子无关的 cnss rails（smpa6 950mV/smpa4 1800/smpa5 1900/smpc8 1350、ldoa5 880 HPM、ldoa9 1200 HPM、cx.lvl 0x100）。

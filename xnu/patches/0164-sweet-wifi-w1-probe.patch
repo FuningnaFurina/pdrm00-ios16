@@ -1,0 +1,815 @@
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_wifi.c
+@@ -0,0 +1,780 @@
++/*
++ * sweet_wifi.c: the QCA6390's first step (W1) on the PDRM00 (SM8250 kona): power the
++ * chip through RPMh, release the pcie_0 power domain/clocks, run the PHY sequence,
++ * release PERST# and read the device's configuration word through PCIe0's iATU.
++ * Boot-arg sweet_wifi=1 runs the probe once at boot; without it nothing here runs.
++ *
++ * Ported from HakiOS-apollo (Mi 10T, same SM8250 kona)
++ * research/ref-hakios-apollo/mi-10t/xnu/files/bsd/dev/hakios.apollo_pcie.c,
++ * lines 1-708 (pins, RPMh TCS, GCC clocks, PHY, controller/link) with the
++ * apollo_* names changed; the PHY sequence is byte-for-byte the PDRM00 tree's
++ * qcom,phy-sequence (device-report/fdt.dts:10557), identical to apollo's.
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <vm/memory_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/systm.h>
++#include <vm/vm_kern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++static int say(const char *format, ...) __printflike(1, 2);
++
++static int
++say(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++
++	va_start(list, format);
++	vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	printf("%s", line);
++	return 0;
++}
++
++static inline uint32_t
++rd(vm_offset_t address)
++{
++	return *(volatile uint32_t *)address;
++}
++
++static inline void
++wr(vm_offset_t address, uint32_t value)
++{
++	*(volatile uint32_t *)address = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++sleep_us(uint32_t us)
++{
++	delay_for_interval(us, NSEC_PER_USEC);
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static uint64_t
++now_us(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_USEC;
++}
++
++static LCK_GRP_DECLARE(sweet_wifi_lck_grp, "sweet-wifi");
++LCK_MTX_DECLARE(sweet_wifi_tcs_lock, &sweet_wifi_lck_grp);
++static LCK_SPIN_DECLARE(sweet_wifi_gcc_vote_lock, &sweet_wifi_lck_grp);
++
++static void
++sweet_wifi_gcc_vote(vm_offset_t vote_register, uint32_t bits)
++{
++	lck_spin_lock(&sweet_wifi_gcc_vote_lock);
++	*(volatile uint32_t *)vote_register |= bits;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	lck_spin_unlock(&sweet_wifi_gcc_vote_lock);
++}
++
++/* ---- pins (TLMM: one page per pin, all four on the north tile) ------------------------------------- */
++
++#define TLMM_NORTH_PHYS         0x0f900000UL
++#define PIN_WLAN_EN             20
++#define PIN_PERST               79
++#define PIN_CLKREQ              80
++#define PIN_WAKE                81
++#define PIN_FUNCTION_PCI_E0     1
++#define PULL_NONE               0
++#define PULL_DOWN               1
++#define PULL_UP                 3
++
++static vm_offset_t pin_wlan_en, pins_pcie;      /* pin 20's page; pins 79 to 81's three */
++
++static vm_offset_t
++pin(unsigned n)
++{
++	return n == PIN_WLAN_EN ? pin_wlan_en : pins_pcie + 0x1000UL * (n - PIN_PERST);
++}
++
++static void
++pin_setup(unsigned n, unsigned function, unsigned pull, unsigned ma, bool output, bool high)
++{
++	if (output) {
++		wr(pin(n) + 4, high ? 2 : 0);   /* the level first */
++	}
++	wr(pin(n), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
++}
++
++static void
++pin_set(unsigned n, bool high)
++{
++	wr(pin(n) + 4, high ? 2 : 0);
++}
++
++/* ---- RPMh: the command database, and TCS 1 of the application processor's sequencer ---------------- */
++
++#define CMD_DB_PHYS             0x80860000UL
++#define CMD_DB_SIZE             0x20000UL
++#define RSC_PHYS                0x18220000UL    /* rsc@18200000, DRV 2 */
++#define RSC_SIZE                0x10000UL
++#define RSC_TCS_BASE            0xd00
++#define RSC_IRQ_STATUS          (RSC_TCS_BASE + 0x04)
++#define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 0x08)
++#define RSC_TCS(n)              (RSC_TCS_BASE + 672 * (n))
++#define TCS_WAIT_FOR_DONE       0x10
++#define TCS_CONTROL             0x14
++#define TCS_STATUS              0x18
++#define TCS_ENABLED             0x1c
++#define TCS_COMMAND(c)          (0x30 + 20 * (c))
++#define TCS_ACTIVE_MODE         (1u << 16)
++#define TCS_TRIGGER             (1u << 24)
++#define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)
++#define WIFI_TCS                2               /* the second TCS for requests made at once; hakios.apollo_adsp.c has the first */
++#define VRM_VOLTAGE             0x0             /* millivolts */
++#define VRM_ENABLE              0x4
++#define VRM_MODE                0x8
++#define LDO_MODE_HPM            7
++
++struct cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++static const struct cmd_db_header *cmd_db;
++static vm_offset_t rsc;
++
++/* A resource's address in RPMh (0: not there), and its level table (ARC resources) */
++static uint32_t
++cmd_db_find(const char *name, const uint8_t **levels, uint32_t *length)
++{
++	char id[8] = { 0 };
++
++	if (cmd_db == NULL) {
++		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
++	}
++	if (cmd_db == NULL || !(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 &&
++	    cmd_db->magic[3] == 0x0c)) {
++		return 0;
++	}
++	strlcpy(id, name, sizeof(id));
++	for (unsigned s = 0; s < 8; s++) {
++		const struct cmd_db_slave *slave = &cmd_db->slave[s];
++		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
++
++		if (slave->id == 0 || slave->count > 512) {
++			continue;
++		}
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (memcmp(entry[i].id, id, sizeof(id)) != 0) {
++				continue;
++			}
++			if (levels != NULL) {
++				*levels = cmd_db->data + slave->data_offset + entry[i].offset;
++				*length = entry[i].length;
++			}
++			return entry[i].address;
++		}
++	}
++	return 0;
++}
++
++/* What RPMh's command database has of regulators (for the log, when a rail is not found) */
++static void
++cmd_db_list(void)
++{
++	char line[280];
++	int at = snprintf(line, sizeof(line), "sweet wifi: RPMh's regulators:");
++
++	for (unsigned s = 0; s < 8 && cmd_db != NULL; s++) {
++		const struct cmd_db_slave *slave = &cmd_db->slave[s];
++		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
++
++		if (slave->id == 0 || slave->count > 512) {
++			continue;
++		}
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (memcmp(entry[i].id, "smp", 3) != 0 && memcmp(entry[i].id, "ldo", 3) != 0 && memcmp(entry[i].id, "bob", 3) != 0) {
++				continue;
++			}
++			if (at > (int)sizeof(line) - 12) {
++				say("%s\n", line);
++				at = snprintf(line, sizeof(line), "sweet wifi: ...");
++			}
++			at += snprintf(line + at, sizeof(line) - (size_t)at, " %.8s", entry[i].id);
++		}
++	}
++	say("%s\n", line);
++}
++
++/*
++ * One request of up to 16 writes, made at once (active), through TCS 1; true when RPMh says done. TCS 1 is shared with
++ * apollo_rpmh_bcm_vote() (hakios.apollo_cpufreq.c): the whole request, its wait included, under sweet_wifi_tcs_lock.
++ */
++static bool
++tcs_send(const uint32_t *address, const uint32_t *value, unsigned count, const char *what)
++{
++	vm_offset_t tcs = rsc + RSC_TCS(WIFI_TCS);
++	uint32_t mask = (count >= 32 ? ~0u : (1u << count) - 1), done = 0;
++	uint64_t began;
++
++	lck_mtx_lock(&sweet_wifi_tcs_lock);
++	if (rd(tcs + TCS_STATUS) == 0) {
++		lck_mtx_unlock(&sweet_wifi_tcs_lock);
++		say("sweet wifi: RPMh's TCS %u is busy (control %#x): %s not asked\n", WIFI_TCS, rd(tcs + TCS_CONTROL), what);
++		return false;
++	}
++	wr(rsc + RSC_IRQ_CLEAR, 1u << WIFI_TCS);
++	for (unsigned c = 0; c < count; c++) {
++		wr(tcs + TCS_COMMAND(c), MSGID_WRITE_WAITED);
++		wr(tcs + TCS_COMMAND(c) + 4, address[c]);
++		wr(tcs + TCS_COMMAND(c) + 8, value[c]);
++	}
++	wr(tcs + TCS_WAIT_FOR_DONE, mask);
++	wr(tcs + TCS_ENABLED, mask);
++	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~TCS_TRIGGER);
++	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_ACTIVE_MODE);
++	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_TRIGGER);
++	/*
++	 * Done: every command says completed (bit 16; Linux rpmh-rsc's CMD_STATUS_COMPL). The TCS's own bit in the IRQ
++	 * status is not to be waited for: the boot loader has enabled that interrupt for TCS 0 only, and TCS 1's never
++	 * sets (seen on the phone: every command 0x10101, the IRQ status bit still clear after 100 ms).
++	 */
++	began = now_us();
++	while (now_us() - began < 100000) {
++		bool all = true;
++
++		for (unsigned c = 0; c < count && all; c++) {
++			all = (rd(tcs + TCS_COMMAND(c) + 12) & (1u << 16)) != 0;
++		}
++		/* (and the TCS idle again, a little later: a command's status from the request before must not count) */
++		all = all && rd(tcs + TCS_STATUS) != 0 && now_us() - began >= 100;
++		if (all || (rd(rsc + RSC_IRQ_STATUS) & (1u << WIFI_TCS))) {
++			done = 1;
++			break;
++		}
++		sleep_us(50);
++	}
++	if (!done) {
++		/* what each command says: [16] it was sent, [8] completed, [0] ... (Linux rpmh-rsc: CMD_STATUS_ISSUED/COMPL) */
++		char line[260];
++		int at = snprintf(line, sizeof(line), "sweet wifi: TCS %u status %#x control %#x; the commands:", WIFI_TCS,
++		    rd(tcs + TCS_STATUS), rd(tcs + TCS_CONTROL));
++
++		for (unsigned c = 0; c < count && at < (int)sizeof(line) - 24; c++) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, " %#x=%#x:%#x", address[c], value[c],
++			    rd(tcs + TCS_COMMAND(c) + 12));
++		}
++		say("%s\n", line);
++	}
++	wr(rsc + RSC_IRQ_CLEAR, 1u << WIFI_TCS);
++	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
++	wr(tcs + TCS_ENABLED, 0);
++	lck_mtx_unlock(&sweet_wifi_tcs_lock);
++	say("sweet wifi: RPMh %s %s (%u writes, %llu us)\n", done ? "has done" : "HAS NOT SAID DONE to", what, count,
++	    now_us() - began);
++	return done != 0;
++}
++
++/* The same writes one at a time, when together they are not done: which of them RPMh does not take */
++static bool
++tcs_send_each(const uint32_t *address, const uint32_t *value, unsigned count, const char *what)
++{
++	unsigned failed = 0;
++
++	if (tcs_send(address, value, count, what)) {
++		return true;
++	}
++	for (unsigned c = 0; c < count; c++) {
++		char one[48];
++
++		snprintf(one, sizeof(one), "%#x = %u alone", address[c], value[c]);
++		failed += !tcs_send(&address[c], &value[c], 1, one);
++	}
++	return failed == 0;
++}
++
++static const struct {
++	const char *name;
++	uint32_t mv;
++	bool hpm, optional;
++} rails[] = {
++	/*
++	 * The radio's rails in PWM (mode 7, pmic5 SMPS "fast"): the firmware crashed (watchdog) the moment it powered the
++	 * radio, in mission and in calibration mode alike (25 October). smpc8's device-tree node starts it in low-power mode
++	 * (qcom,init-mode 1, LPM, until 200 mA are asked for: qcom,mode-threshold-currents), and on Android other processors'
++	 * votes lift it; here nobody else votes.
++	 */
++	{ "smpa6", 950, true },         /* vdd-wlan-aon, vdd-wlan-dig */
++	{ "smpa4", 1800, false },       /* vdd-wlan-io */
++	{ "smpa5", 1900, true },        /* vdd-wlan-rfa1 */
++	{ "smpc8", 1350, true },        /* vdd-wlan-rfa2 */
++	{ "smpf2", 950, false, true },  /* not a supply of cnss's (vdd-wlan-* are smpa6/smpa4/smpa5/smpc8): only qcom,cmd_db_name, the CPR's PMIC address; this phone's cmd-db has no smpf* (so no CPR voltage either: cnss2's cnss_update_cpr_info() needs it) */
++	{ "ldoa5", 880, true },         /* PCIe's vreg-0p9, 73.5 mA */
++	{ "ldoa9", 1200, true },        /* PCIe's vreg-1p8 (1.2 V on this phone), 16 mA */
++};
++#define RAILS (sizeof(rails) / sizeof(rails[0]))
++
++static bool
++power_on(void)
++{
++	uint32_t address[16], value[16], base[RAILS], cx, length = 0;
++	const uint8_t *levels = NULL;
++	unsigned n = 0, position = ~0u;
++
++	for (unsigned r = 0; r < RAILS; r++) {
++		base[r] = cmd_db_find(rails[r].name, NULL, NULL);
++		if (base[r] != 0) {
++			say("sweet wifi: cmd-db: %s found at %#x\n", rails[r].name, base[r]);
++		} else {
++			say("sweet wifi: cmd-db: %s NOT FOUND\n", rails[r].name);
++		}
++		if (base[r] == 0) {
++			say("sweet wifi: RPMh has no %s%s\n", rails[r].name, rails[r].optional ? ": left out" : "");
++			cmd_db_list();
++			if (!rails[r].optional) {
++				return false;
++			}
++		}
++	}
++	cx = cmd_db_find("cx.lvl", &levels, &length);
++	if (cx == 0 || levels == NULL) {
++		say("sweet wifi: RPMh has no cx.lvl\n");
++		return false;
++	}
++	for (unsigned l = 0; l < length / 2 && l < 16; l++) {
++		if ((uint32_t)(levels[2 * l] | levels[2 * l + 1] << 8) >= 0x100) {
++			position = l;
++			break;
++		}
++	}
++	if (position == ~0u) {
++		/* (a vote for position 0 would be CX off, not a level for the chip: nothing is asked) */
++		say("sweet wifi: cx.lvl has no level of 0x100 or more among its first %u: no CX vote, no power\n", length / 2 < 16 ? length / 2 : 16);
++		return false;
++	}
++	/* first the voltages and the modes, then the enables and the CX level */
++	for (unsigned r = 0; r < RAILS; r++) {
++		if (base[r] == 0) {
++			continue;
++		}
++		address[n] = base[r] + VRM_VOLTAGE, value[n++] = rails[r].mv;
++		if (rails[r].hpm) {
++			address[n] = base[r] + VRM_MODE, value[n++] = LDO_MODE_HPM;
++		}
++	}
++	if (!tcs_send_each(address, value, n, "the voltages of the Wi-Fi's and PCIe's rails")) {
++		return false;
++	}
++	n = 0;
++	for (unsigned r = 0; r < RAILS; r++) {
++		if (base[r] != 0) {
++			address[n] = base[r] + VRM_ENABLE, value[n++] = 1;
++		}
++	}
++	address[n] = cx, value[n++] = position;
++	if (!tcs_send_each(address, value, n, "the rails on, and CX at level 0x100")) {
++		return false;
++	}
++	for (unsigned r = 0; r < RAILS; r++) {
++		if (base[r] == 0) {
++			continue;
++		}
++		say("sweet wifi: %s at %#x: %u mV%s\n", rails[r].name, base[r], rails[r].mv, rails[r].hpm ? ", high-power mode" : "");
++	}
++	say("sweet wifi: cx.lvl at %#x: position %u\n", cx, position);
++	return true;
++}
++
++/* ---- clocks and the power domain (GCC, kona: gcc-kona.c) ------------------------------------------- */
++
++#define GCC_PHYS                0x00100000UL
++#define GCC_SIZE                0x00091000UL
++#define GCC_VOTE                0x52008         /* APCS_GCC_BRANCH_ENA_VOTE_1 */
++#define VOTE_PCIE0              0x3fu           /* slv_axi 0, mstr_axi 1, cfg_ahb 2, aux 3, pipe 4, slv_q2a 5 */
++#define PCIE0_GDSCR             0x6b004         /* bit 0 collapse, bit 31 power on */
++#define PCIE0_BCR               0x6b000
++#define PCIE0_PHY_BCR           0x6c01c
++#define PCIE0_CFG_AHB_CBCR      0x6b024         /* bit 31: off */
++#define PCIE0_MSTR_AXI_CBCR     0x6b01c
++#define PCIE0_SLV_AXI_CBCR      0x6b014
++#define PCIE0_AUX_CBCR          0x6b028
++#define PCIE0_AUX_RCG           0x6b038         /* cmd; cfg at +4 */
++#define REFGEN_RCG              0x6f014
++#define REFGEN_CBCR             0x6f02c
++#define TBU_CBCR                0x9000c         /* gcc_aggre_noc_pcie_tbu_clk */
++#define SF_TBU_CBCR             0x8d058         /* gcc_ddrss_pcie_sf_tbu_clk */
++#define WIFI_CLKREF             0x8c004         /* gcc_pcie_wifi_clkref_en */
++#define CLK_OFF                 (1u << 31)
++
++static vm_offset_t gcc;
++
++static bool
++rcg_set(uint32_t rcg, uint32_t cfg, const char *what)
++{
++	wr(gcc + rcg + 4, (rd(gcc + rcg + 4) & ~0x371fu) | cfg);
++	wr(gcc + rcg, rd(gcc + rcg) | 1);
++	for (int i = 0; i < 500 && (rd(gcc + rcg) & 1); i++) {
++		sleep_us(2);
++	}
++	if (rd(gcc + rcg) & 1) {
++		say("sweet wifi: %s does not take its new rate (cmd %#x)\n", what, rd(gcc + rcg));
++		return false;
++	}
++	return true;
++}
++
++static bool
++branch_on(uint32_t cbcr, const char *what)
++{
++	wr(gcc + cbcr, rd(gcc + cbcr) | 1);
++	for (int i = 0; i < 200 && (rd(gcc + cbcr) & CLK_OFF); i++) {
++		sleep_us(5);
++	}
++	if (rd(gcc + cbcr) & CLK_OFF) {
++		say("sweet wifi: %s stays off (%#x)\n", what, rd(gcc + cbcr));
++		return false;
++	}
++	return true;
++}
++
++static bool
++clocks_on(void)
++{
++	/* the power domain first: what is in it is unclocked and unreachable until it is on */
++	wr(gcc + PCIE0_GDSCR, rd(gcc + PCIE0_GDSCR) & ~1u);
++	for (int i = 0; i < 100 && !(rd(gcc + PCIE0_GDSCR) & (1u << 31)); i++) {
++		sleep_us(10);
++	}
++	if (!(rd(gcc + PCIE0_GDSCR) & (1u << 31))) {
++		say("sweet wifi: the pcie_0 power domain does not come on (GDSCR %#x)\n", rd(gcc + PCIE0_GDSCR));
++		return false;
++	}
++	if (!rcg_set(PCIE0_AUX_RCG, 0 << 8 | 1, "pcie_0 aux (XO, 19.2 MHz)") ||
++	    !rcg_set(REFGEN_RCG, 1 << 8 | 11, "the PHY's refgen (GPLL0 / 6, 100 MHz)")) {
++		return false;
++	}
++	sweet_wifi_gcc_vote(gcc + GCC_VOTE, VOTE_PCIE0);    /* (shared with the touch, haptic and amplifier drivers: under its lock) */
++	if (!branch_on(TBU_CBCR, "the aggregate NoC's PCIe TBU clock") || !branch_on(SF_TBU_CBCR, "DDRSS's PCIe TBU clock") ||
++	    !branch_on(REFGEN_CBCR, "the PHY's refgen clock") || !branch_on(WIFI_CLKREF, "the Wi-Fi's clock reference")) {
++		return false;
++	}
++	for (int i = 0; i < 200; i++) {
++		if (!((rd(gcc + PCIE0_CFG_AHB_CBCR) | rd(gcc + PCIE0_MSTR_AXI_CBCR) | rd(gcc + PCIE0_AUX_CBCR)) & CLK_OFF)) {
++			say("sweet wifi: the pcie_0 power domain and clocks are on (GDSCR %#x; cfg %#x, mstr %#x, slv %#x, aux %#x)\n",
++			    rd(gcc + PCIE0_GDSCR), rd(gcc + PCIE0_CFG_AHB_CBCR), rd(gcc + PCIE0_MSTR_AXI_CBCR),
++			    rd(gcc + PCIE0_SLV_AXI_CBCR), rd(gcc + PCIE0_AUX_CBCR));
++			return true;
++		}
++		sleep_us(5);
++	}
++	say("sweet wifi: the pcie_0 clocks stay off: cfg %#x, mstr %#x, aux %#x\n", rd(gcc + PCIE0_CFG_AHB_CBCR),
++	    rd(gcc + PCIE0_MSTR_AXI_CBCR), rd(gcc + PCIE0_AUX_CBCR));
++	return false;
++}
++
++static void
++bcr_pulse(uint32_t bcr)
++{
++	wr(gcc + bcr, rd(gcc + bcr) | 1);
++	sleep_ms(1);
++	wr(gcc + bcr, rd(gcc + bcr) & ~1u);
++	sleep_ms(1);
++}
++
++/* ---- the PHY (QMP, gen3 x1): the tree's qcom,phy-sequence --------------------------------------------- */
++
++#define PHY_PHYS                0x01c06000UL
++#define PHY_SIZE                0x1000UL
++#define PCS_STATUS1             0x814           /* bit 6: PHYSTATUS, clear when ready */
++
++static vm_offset_t phy;
++
++static const uint16_t phy_sequence[][2] = {     /* offset, value: /soc/qcom,pcie@1c00000 qcom,phy-sequence (no delays) */
++	{ 0x840, 0x03 }, { 0x094, 0x08 }, { 0x154, 0x34 }, { 0x16c, 0x08 }, { 0x058, 0x0f }, { 0x0a4, 0x42 }, { 0x110, 0x24 },
++	{ 0x11c, 0x03 }, { 0x118, 0xb4 }, { 0x10c, 0x02 }, { 0x1bc, 0x11 }, { 0x0bc, 0x82 }, { 0x0d4, 0x03 }, { 0x0d0, 0x55 },
++	{ 0x0cc, 0x55 }, { 0x0b0, 0x1a }, { 0x0ac, 0x0a }, { 0x0c4, 0x68 }, { 0x0e0, 0x02 }, { 0x0dc, 0xaa }, { 0x0d8, 0xab },
++	{ 0x0b8, 0x34 }, { 0x0b4, 0x14 }, { 0x158, 0x01 }, { 0x074, 0x06 }, { 0x07c, 0x16 }, { 0x084, 0x36 }, { 0x078, 0x06 },
++	{ 0x080, 0x16 }, { 0x088, 0x36 }, { 0x1b0, 0x1e }, { 0x1ac, 0xca }, { 0x1b8, 0x18 }, { 0x1b4, 0xa2 }, { 0x050, 0x07 },
++	{ 0x010, 0x01 }, { 0x01c, 0x31 }, { 0x020, 0x01 }, { 0x024, 0xde }, { 0x028, 0x07 }, { 0x030, 0x4c }, { 0x034, 0x06 },
++	{ 0x29c, 0x12 }, { 0x284, 0x35 }, { 0x23c, 0x11 }, { 0x51c, 0x03 }, { 0x518, 0x1c }, { 0x524, 0x1e }, { 0x4e8, 0x00 },
++	{ 0x4ec, 0x0e }, { 0x4f0, 0x4a }, { 0x4f4, 0x0f }, { 0x5b4, 0x04 }, { 0x434, 0x7f }, { 0x444, 0x70 }, { 0x510, 0x17 },
++	{ 0x4d4, 0x04 }, { 0x4d8, 0x07 }, { 0x598, 0xd4 }, { 0x59c, 0x54 }, { 0x5a0, 0xdb }, { 0x5a4, 0x3b }, { 0x5a8, 0x31 },
++	{ 0x584, 0x24 }, { 0x588, 0xe4 }, { 0x58c, 0xec }, { 0x590, 0x3b }, { 0x594, 0x36 }, { 0x570, 0x3f }, { 0x574, 0x3f },
++	{ 0x578, 0xff }, { 0x57c, 0x7f }, { 0x580, 0x14 }, { 0x4fc, 0x00 }, { 0x4f8, 0xc0 }, { 0x460, 0x30 }, { 0x464, 0x00 },
++	{ 0x5bc, 0x0c }, { 0x4dc, 0x1b }, { 0x408, 0x0c }, { 0x414, 0x03 }, { 0x5b8, 0x30 }, { 0x9a4, 0x01 }, { 0xc90, 0x00 },
++	{ 0xc40, 0x01 }, { 0xc48, 0x01 }, { 0xc50, 0x00 }, { 0xcb4, 0x33 }, { 0xcbc, 0x00 }, { 0xce0, 0x58 }, { 0xca4, 0x0f },
++	{ 0x048, 0x90 }, { 0xc1c, 0xc1 }, { 0x988, 0x77 }, { 0x998, 0x0b }, { 0x8dc, 0x0d }, { 0x9ec, 0x12 }, { 0x800, 0x00 },
++	{ 0x844, 0x03 },
++};
++
++static bool
++phy_on(void)
++{
++	bcr_pulse(PCIE0_PHY_BCR);
++	for (unsigned i = 0; i < sizeof(phy_sequence) / sizeof(phy_sequence[0]); i++) {
++		wr(phy + phy_sequence[i][0], phy_sequence[i][1]);
++	}
++	sleep_ms(1);
++	for (int i = 0; i < 50; i++) {
++		if (!(rd(phy + PCS_STATUS1) & (1u << 6))) {
++			say("sweet wifi: the PHY is ready (%u writes; PCS status %#x)\n",
++			    (unsigned)(sizeof(phy_sequence) / sizeof(phy_sequence[0])), rd(phy + PCS_STATUS1));
++			return true;
++		}
++		sleep_us(200);
++	}
++	say("sweet wifi: the PHY is not ready (PCS status %#x)\n", rd(phy + PCS_STATUS1));
++	return false;
++}
++
++/* ---- the controller (DesignWare, with Qualcomm's PARF around it) ------------------------------------ */
++
++#define PARF_PHYS               0x01c00000UL
++#define PARF_SIZE               0x3000UL
++#define PARF_SYS_CTRL           0x000
++#define PARF_PM_CTRL            0x020
++#define PARF_PHY_CTRL           0x040
++#define PARF_MHI_CLOCK_RESET    0x174
++#define PARF_AXI_MSTR_WR_HALT   0x1a8
++#define PARF_LTSSM              0x1b0
++#define PARF_DBI_BASE           0x350           /* and 0x354, the high word */
++#define PARF_SLV_ADDR_SPACE     0x358           /* and 0x35c */
++#define PARF_ATU_BASE           0x634           /* and 0x638 */
++#define PARF_DEVICE_TYPE        0x1000
++/*
++ * The controller tags each requester's memory traffic with a stream from this table, a hash (crc8, polynomial 7, of the
++ * big-endian bus/device/function) to "bdf << 16 | (stream - qcom,smmu-sid-base) << 8 | next" (Linux's pcie-qcom.c,
++ * qcom_pcie_config_sid_1_9_0). The tree's iommu-map: 0x000 to 0x1c00 (the root port), 0x100 (the QCA6390) to 0x1c01.
++ * Left empty, the chip's reads went out as 0x1c00, not through W2b's context, and its boot ROM gave up (error 0xef128100).
++ */
++#define PARF_BDF_TO_SID(n)      (0x2000 + 4 * (n))
++#define BDF_TO_SID_ENTRIES      256
++#define WIFI_BDF                0x100
++#define WIFI_BDF_HASH           0x15            /* crc8 of { 0x01, 0x00 } */
++#define DEVICE_TYPE_RC          0x4
++
++#define DBI_PHYS                0x60000000UL    /* dm_core */
++#define ATU_PHYS                0x60001000UL    /* iatu */
++#define CONF_PHYS               0x60100000UL    /* conf: the device's configuration space, through iATU region 0 */
++#define SLV_ADDR_SPACE_SIZE     0x4000000u      /* qcom,slv-addr-space-size */
++#define DBI_PORT_DEBUG1         0x72c           /* bit 4 link up, bit 29 link in training */
++#define DBI_LINK_CTRL_STATUS    0x080           /* the root port's PCIe capability (at 0x70): link status in the high half */
++#define ATU_CTRL1               0x00
++#define ATU_CTRL2               0x04
++#define ATU_LOWER_BASE          0x08
++#define ATU_UPPER_BASE          0x0c
++#define ATU_LIMIT               0x10
++#define ATU_LOWER_TARGET        0x14
++#define ATU_UPPER_TARGET        0x18
++#define ATU_TYPE_CFG0           0x4
++#define ATU_ENABLE              (1u << 31)
++
++static vm_offset_t parf, dbi, atu, conf;
++
++/*
++ * Where the controller's own registers (DBI) and its address translation (iATU) answer. On this generation the
++ * DBI base is an offset in PCIe0's window (0x60000000), as Linux writes it for ops 2_3_3 (PARF_DBI_BASE_ADDR = 0):
++ * writing the absolute address put DBI outside the window, and it read all ones (seen on the phone). Tried in that
++ * order, and the other way if DBI does not answer; the same for the iATU (offset 0x1000, or absolute).
++ */
++static bool
++dbi_answers(void)
++{
++	return rd(dbi) != 0xffffffffu;
++}
++
++static bool
++atu_answers(void)
++{
++	return rd(atu + ATU_LIMIT) != 0xffffffffu;
++}
++
++static void
++controller_setup(void)
++{
++	say("sweet wifi: PARF as found: DBI base %#x:%#x, iATU base %#x:%#x, address space %#x, DBI reads %#x\n",
++	    rd(parf + PARF_DBI_BASE + 4), rd(parf + PARF_DBI_BASE), rd(parf + PARF_ATU_BASE + 4), rd(parf + PARF_ATU_BASE),
++	    rd(parf + PARF_SLV_ADDR_SPACE), rd(dbi));
++	wr(parf + PARF_DEVICE_TYPE, DEVICE_TYPE_RC);
++	wr(parf + PARF_PHY_CTRL, rd(parf + PARF_PHY_CTRL) & ~1u);
++	wr(parf + PARF_SLV_ADDR_SPACE, SLV_ADDR_SPACE_SIZE);
++	wr(parf + PARF_SLV_ADDR_SPACE + 4, 0);
++	wr(parf + PARF_DBI_BASE, 0);
++	wr(parf + PARF_DBI_BASE + 4, 0);
++	if (!dbi_answers()) {
++		wr(parf + PARF_DBI_BASE, (uint32_t)DBI_PHYS);
++	}
++	wr(parf + PARF_ATU_BASE, (uint32_t)(ATU_PHYS - DBI_PHYS));
++	wr(parf + PARF_ATU_BASE + 4, 0);
++	if (!atu_answers()) {
++		wr(parf + PARF_ATU_BASE, (uint32_t)ATU_PHYS);
++	}
++	say("sweet wifi: DBI base %#x (DBI reads %#x), iATU base %#x (its region 0 limit reads %#x)\n", rd(parf + PARF_DBI_BASE),
++	    rd(dbi), rd(parf + PARF_ATU_BASE), rd(atu + ATU_LIMIT));
++	wr(parf + PARF_SYS_CTRL, rd(parf + PARF_SYS_CTRL) & ~(1u << 29));
++	wr(parf + PARF_MHI_CLOCK_RESET, rd(parf + PARF_MHI_CLOCK_RESET) | 1u << 4);
++	wr(parf + PARF_PM_CTRL, rd(parf + PARF_PM_CTRL) & ~(1u << 5));
++	wr(parf + PARF_AXI_MSTR_WR_HALT, rd(parf + PARF_AXI_MSTR_WR_HALT) | 1u << 31);
++}
++
++static bool
++link_up(void)
++{
++	uint32_t debug = rd(dbi + DBI_PORT_DEBUG1);
++
++	return (debug & (1u << 4)) && !(debug & (1u << 29));
++}
++
++static bool
++link_on(void)
++{
++	uint32_t id, status;
++
++	say("sweet wifi: the root port is %04x:%04x; PERST# goes high in 100 ms\n", rd(dbi) & 0xffff, rd(dbi) >> 16);
++	/* the root port: bus 0, the device behind it on bus 1, memory and bus mastering on */
++	wr(dbi + 0x18, 0x00010100);
++	wr(dbi + 0x04, rd(dbi + 0x04) | 0x6);
++	sleep_ms(100);
++	pin_set(PIN_PERST, true);
++	sleep_ms(1);
++	wr(parf + PARF_LTSSM, rd(parf + PARF_LTSSM) | 1u << 8);
++	for (int i = 0; i < 100 && !link_up(); i++) {
++		sleep_ms(10);
++	}
++	status = rd(dbi + DBI_LINK_CTRL_STATUS) >> 16;
++	if (!link_up()) {
++		say("sweet wifi: THE LINK DID NOT COME UP (port debug %#x, LTSSM %#x, link status %#x)\n",
++		    rd(dbi + DBI_PORT_DEBUG1), rd(parf + PARF_LTSSM), status);
++		return false;
++	}
++	say("sweet wifi: the link is up: gen %u, x%u (port debug %#x)\n", status & 0xf, (status >> 4) & 0x3f,
++	    rd(dbi + DBI_PORT_DEBUG1));
++	/* iATU region 0, outbound: configuration requests of type 0 to bus 1, device 0 */
++	wr(atu + ATU_LOWER_BASE, (uint32_t)CONF_PHYS);
++	wr(atu + ATU_UPPER_BASE, 0);
++	wr(atu + ATU_LIMIT, (uint32_t)CONF_PHYS + 0xfff);
++	wr(atu + ATU_LOWER_TARGET, 1u << 24);
++	wr(atu + ATU_UPPER_TARGET, 0);
++	wr(atu + ATU_CTRL1, ATU_TYPE_CFG0);
++	wr(atu + ATU_CTRL2, ATU_ENABLE);
++	for (int i = 0; i < 10 && !(rd(atu + ATU_CTRL2) & ATU_ENABLE); i++) {
++		sleep_us(10);
++	}
++	id = rd(conf);
++	say("sweet wifi: the device on the link is %04x:%04x%s (class %#x)\n", id & 0xffff, id >> 16,
++	    id == 0x110117cb ? ": THE QCA6390" : "", rd(conf + 0x08) >> 8);
++	return id == 0x110117cb;
++}
++
++/* ---- W1 probe entry (port of apollo wifi_bring_up's W1 half) -------------------------------- */
++
++static volatile bool started;
++static volatile bool clocked;
++
++static void
++sweet_wifi_quiesce(void)
++{
++	if (!started) {
++		return;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	/* PARF only when it was clocked: a register of an unclocked block hangs the bus. */
++	if (clocked && parf != 0) {
++		wr(parf + PARF_LTSSM, rd(parf + PARF_LTSSM) & ~(1u << 8));
++	}
++	if (pin_wlan_en != 0) {
++		pin_set(PIN_PERST, false);
++		pin_set(PIN_WLAN_EN, false);
++	}
++	started = false;
++	clocked = false;
++}
++
++static int
++sweet_wifi_bring_up(void)
++{
++	pin_wlan_en = ml_io_map(TLMM_NORTH_PHYS + 0x1000UL * PIN_WLAN_EN, 0x1000);
++	pins_pcie = ml_io_map(TLMM_NORTH_PHYS + 0x1000UL * PIN_PERST, 0x3000);
++	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
++	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
++	phy = ml_io_map(PHY_PHYS, PHY_SIZE);
++	parf = ml_io_map(PARF_PHYS, PARF_SIZE);
++	dbi = ml_io_map(DBI_PHYS, 0x1000);
++	atu = ml_io_map(ATU_PHYS, 0x1000);
++	conf = ml_io_map(CONF_PHYS, 0x1000);
++	if (!pin_wlan_en || !pins_pcie || !gcc || !rsc || !phy || !parf || !dbi || !atu || !conf) {
++		say("sweet wifi: cannot map the registers\n");
++		return ENXIO;
++	}
++	say("sweet wifi: W1: power the QCA6390 and bring up PCIe0 (as found: WLAN_EN %u, PERST# %u, GDSCR %#x)\n",
++	    rd(pin(PIN_WLAN_EN) + 4) & 1, rd(pin(PIN_PERST) + 4) & 1, rd(gcc + PCIE0_GDSCR));
++	started = true;
++	/* PERST# held low and the chip off while its power comes */
++	pin_setup(PIN_PERST, 0, PULL_DOWN, 2, true, false);
++	pin_setup(PIN_WAKE, 0, PULL_UP, 2, false, false);
++	pin_setup(PIN_WLAN_EN, 0, PULL_DOWN, 2, true, false);
++	if (!power_on()) {
++		goto off;
++	}
++	sleep_ms(100);
++	pin_setup(PIN_WLAN_EN, 0, PULL_UP, 16, true, true);
++	sleep_ms(60);
++	say("sweet wifi: WLAN_EN is high (%u)\n", rd(pin(PIN_WLAN_EN) + 4) & 1);
++	pin_setup(PIN_CLKREQ, PIN_FUNCTION_PCI_E0, PULL_UP, 2, false, false);
++	if (!clocks_on()) {
++		goto off;
++	}
++	clocked = true;
++	if (!phy_on()) {
++		goto off;
++	}
++	bcr_pulse(PCIE0_BCR);
++	controller_setup();
++	if (!link_on()) {
++		goto off;
++	}
++	say("sweet wifi: W1 DONE: the QCA6390 is on PCIe0, link up, configuration space readable\n");
++	return 0;
++off:
++	sweet_wifi_quiesce();
++	say("sweet wifi: W1 failed: PERST# and WLAN_EN are down again\n");
++	return EIO;
++}
++
++void
++sweet_wifi_init(void)
++{
++	uint32_t stage = 0;
++
++	if (!PE_parse_boot_argn("sweet_wifi", &stage, sizeof(stage)) || stage == 0) {
++		return;
++	}
++	printf("SWEET WIFI: boot-arg sweet_wifi=%u: W1 probe\n", stage);
++	if (sweet_wifi_bring_up() == 0) {
++		printf("SWEET WIFI: link up 17cb:1101\n");
++	} else {
++		printf("SWEET WIFI: W1 probe failed\n");
++	}
++}
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@
+ bsd/dev/sweet_geni.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
++bsd/dev/sweet_wifi.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_smmu.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -55,6 +55,7 @@
+ extern void sweet_usb_probe(void);
+ extern void sweet_adsp_init(void);
+ extern void sweet_audio_init(void);
++extern void sweet_wifi_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -664,6 +665,7 @@
+ 	sweet_usb_probe();
+ 	sweet_adsp_init();
+ 	sweet_audio_init();
++	sweet_wifi_init();
+ 	return 0;
+ }
+ 
