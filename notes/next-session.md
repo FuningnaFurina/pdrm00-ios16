@@ -6,6 +6,7 @@
 - 手机至今无 adb（root29w4「m7bx=k53：0166+0167+W1+W2a」运行中，21:35:04 起；capture root29w4 已于 22:05 结束）。用户还没进 TWRP。
 - 待用户进 TWRP：先 `tools\round29w5.ps1`（boot **m7by**=k54: 0168+0169，extra sweet_wifi=3；看 `SWEET WIFI: W2b prep DONE` 或 `W2b prep failed`、0169 音量键 5 s 兜底 + 电源键息屏恢复）；m7by 通过后再 `tools\round29w6.ps1`（boot **m7bz**=k55: 0170，extra sweet_wifi=4；看 `W2b prep DONE` → `SWEET WIFI: W2b DONE` 或 `W2b failed`）。m7by 镜像 md5 **ADCCB40E17ACA1514D15E3759E588249**（89,565,632 B）。若 m7bz 编译/运行失败：编译错按 append-only 加 0171；运行错看串口 `sweet wifi: W2b:` 行。
 - 后续（W2c：MHI ready/init + BHIe 下载全量 AMSS）计划见 `notes/M10-wifi-w2c-plan.md`。
+- **m7bz 建成（23:15）**：`port\pdrm00\shim\m2-m7bz.img` 90,106,304 B md5 **B7FABD93A94657FDD8B77B68311C7101**，payload-m7bz.bin 17,379,664 B（extra 含 sweet_wifi=4）；构建 job pwsh-2b9ca8922236434d 结束（BUILD_M7BZ_EXIT=0）。
 
 ## 旧（12-27 22:28）：**m7by（k54=0166+0167+0168 prep+0169）已建好（`port\pdrm00\shim\m2-m7by.img` 89,565,632 B，md5 **ADCCB40E17ACA1514D15E3759E588249**，payload-m7by.bin 16,838,832 B）；手机仍无 adb（root29w4 运行中）；`tools\round29w5.ps1` 就绪待用户进 TWRP 后跑。0170（W2b BHI first stage）此时提交，CI 跑 k55（含 0168/0169/0170）**
 - round29w5.ps1：TWRP adb → reboot bootloader → fastboot boot m2-m7by.img → capture root29w5 1800 s。测点同上（`W2b prep DONE` / 0169 兜底 / 电源键息屏）。
