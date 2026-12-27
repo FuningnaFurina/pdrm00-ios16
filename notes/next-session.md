@@ -1,3 +1,18 @@
+# 下一次开工（刷新于 2026-12-27 14:18）
+
+## 最新（12-27 14:18）：root27 预建 mobilegestaltcache 容器无效（仍 ~14 min）；查上游先例得修法 = ADT `/product` `udid-version` 1→2；已出 m2-m7bt.img，等用户进 TWRP 后 round28 自动 boot
+- **root27 结果**：round27 13:31:48 起（TWRP）→ flash root27 13:40:47 DONE / md5 一致 13:42:22 → boot `m2-m7bs.img` 13:42:30。`logs/serial-root27.txt`（采集到 14:10 左右 ~2.08 MB，job `pwsh-89713c3f85c441dc` 仍在跑到 2700 s ≈ 14:27）：首次 `SWEET FB: display on` L7044，与 root26 同（~14.5 min，约 13:57）→ **预建 systemgroup.com.apple.mobilegestaltcache 容器无效**（lsd 仍等 libMG 超时）。之后 L12347/12745 还有两次 display on（息屏/亮屏）。
+- **上游先例（已核实原文，GitHub API base64 解码）**：`qiumochen/UniXNU-zizhan` `docs/progress/2026-11-02-settings-launch.md`（commit 9d675a2d…，sha b14cbae0…）。pong 首次打开设置白屏 6.4 s；主线程 `-[ISDefaults init]`(IconServices) → `MGCopyAnswer("UniqueDeviceID")` → libMobileGestalt UDID 计算 → `MGCopyAnswer(WifiAddress)` → `dispatch_semaphore_wait`。libMG 按 `IODeviceTree:/product` 的 `udid-version` 选算法：**1 = 旧算法 SHA1(SerialNumber+ECID+WifiAddress+BluetoothAddress)；2 = ChipID-ECID（取 /chosen 的 chip-id、unique-chip-id）**。Pong ADT 写 1 且 WifiAddress 等不到。**修复：ADT /product 写 `udid-version=2`** → 首次打开 1219 ms（原 6436 ms）。
+- **我们这边对应**：反汇编 libMobileGestalt（base 0x19c555000）确认等待助手 `+0x27430`（dispatch_semaphore + 全局队列 block → `CFRunLoopRunInMode`，超时打 `MGIOKitSupport.c` 的 `"giving up waiting for match - runloop result is %d"`，匹配的 IOKit 类字符串=`IONetworkController`/`IOService`）；lsd t1 栈 `libMG+0x274bc` 正是在等 WifiAddress。我们的 `/chosen` 已有 `chip-id=0x8015`、`unique-chip-id=b.ECID`（0x01630f5f0a00c0de），只差 `/product/udid-version=1`（来自 D22AP 真机树，`research/ipsw-x/d22ap.adt` 原生就是 1）。
+- **已做（离线）**：
+  - `port/pdrm00/adt/pdrm00.adt`：原地改 `/product/udid-version` 4 字节 1→2（adt.py parse/serialize，长度不变 16576 B）；备份 `port/pdrm00/adt/pdrm00-udid1.adt`。
+  - `ref-tools/mkadt.py`：`product_props` 过滤 `udid-version` 后追加 `('udid-version', u32(2))`（以后重生成 ADT 也保持；注释写明先例）。
+  - **`port/pdrm00/shim/payload-m7bt.bin`**（16,820,832 B md5 AE3857353E96E25F33B9CBF7472AAD64；k49 `research/artifacts/k49/kernel.development.sweet` + 新 ADT，EXTRA 同 m7bs：`sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweetsample=SpringBoard,backboardd,lsd,installd,containermanagerd`）；**`port/pdrm00/shim/m2-m7bt.img`**（89,545,152 B md5 **B816CB88EC0B5443984966BD233A104A**）。
+  - `tools/round28.ps1`：等 TWRP adb（480 min）→ 杀旧 capture → `adb reboot bootloader` → `fastboot boot m2-m7bt.img` → `capture-when-present -Name root28 -MaxSecs 2700`；日志 `logs\round28.log`、`logs\serial-root28.txt`。待启为后台 job。
+  - 旧 round27 capture job `pwsh-89713c3f85c441dc` 到 14:27 左右自然结束（round28 会先杀旧 capture）。
+- **判据**：serial-root28.txt 首次 `SWEET FB: display on` 是否显著提前（理想 boot 后 1–3 min 内；甚至 160 s 的 rectest/launchd 阶段就出）。提前 → 根因命中；仍 ~14 min → 看 `SMP lsd`/`SMP SpringBoard` 栈是否还在 libMG 等待（可能 udid-version 属性没被读/还有其他 MG 查询等 IOKit，再查 dm 或 adt dump 验证）。手机当前 root27 运行中、无 adb/fastboot；**需用户进 TWRP**（保持 USB）后 round28 自动接手。
+- 无活跃后台任务需收集（round27 capture job 仍在，round28 启动后会杀它）；本轮无 CI/内核改动。
+
 # 下一次开工（刷新于 2026-12-27 13:32）
 
 ## 最新（12-27 13:32）：root27 已刷（等结果）——验证慢启动根因候选：预建 mobilegestaltcache 容器
