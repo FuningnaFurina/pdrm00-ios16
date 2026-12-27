@@ -1,0 +1,10 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -8,6 +8,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include "sweet_spmi.h"
