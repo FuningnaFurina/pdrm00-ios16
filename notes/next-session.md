@@ -1,6 +1,15 @@
-# 下一次开工（刷新于 2026-12-27 23:55）
+# 下一次开工（刷新于 2026-12-28 01:02）
 
-## 最新（12-27 23:55）：**0171 W2c（MHI ready/init → M0 + BHIe 全量 AMSS）本地已生成、dry-run OK；待提交 → CI → build m7c0 → boot 测试**
+## 最新（12-28 01:02）：**用户 01:00 说「我要睡觉了，你停下吧」→ 已停掉 round29w7 及所有后台任务。m7c0/0171 真机结果已出来：W2b 通过，W2c 失败（MHI 不到 READY）**
+- round29w7 实际在 **00:40:09** 用 fastboot boot 了 m2-m7c0.img（用户进了 TWRP），capture 跑到 01:01（被中止），日志 `logs\serial-root29w7.txt`（351,174 B）。关键行：
+  * `sweet wifi: W2b: the chip took the first stage after 51 ms: BHI status 0xae9ef6b1`、`SWEET WIFI: W2b DONE …`
+  * `sweet wifi: W2c: MHISTATUS readable after 0 ms (0 reads all ones): 0`、`sweet wifi: W2c: waiting for READY +0 ms: execution environment 0 (PBL (the boot ROM: waiting for its first image)), MHI state 0 (MHISTATUS 0), BHI status 0xffffffff`
+  * `sweet wifi: W2c: THE CHIP DID NOT BECOME READY in 20 s: MHICTRL 0, MHISTATUS 0`
+  * `sweet wifi: FINAL DUMP (W2c: READY not reached)` → `final: PCI command/status 0x100006, link up (port debug 0x8000010)`；`final: MHI status 0, control 0, BHI status 0xffffffff, error 0xef0e0003`；`final: SMMU: global status 0 (stream 0); context 4: status 0x400, address 0x1ccfea455aadb, syndrome 0x60478, sctlr 0x127`；`SWEET WIFI: W2c failed`。
+  * 说明：W2b 的 first stage 成功（BHI 接受 0x80000 首段），但 W2c 里 BHI status 变成 0xffffffff、MHI 未 ready、EE 仍 0；SMMU context 4 有 fault（status 0x400，syndrome 0x60478，sctlr 0x127）。下一步先查 `w2c_prepare`（MHI ready 轮询前是否应先把 AMSS 经 BHIe 全量（9 段）写入后再等 READY？顺序错：apollo 是先 mhi_ready_state_transition（EE=SBL→MHI READY/M0）还是先 BHIe？对照 apollo_pcie.c 1659–2266 的 mhi_ready_state_transition 与 mhi_download_amss_image 顺序及 BHIe 前提（BHI status 0xffffffff 可能因为 BHI 已被 first_stage 关闭 or 我们 BHIe 前没清 BHIE 中断/没设 BHI_INTVEC）；另 `w2c_rddm_prepare` 未做）。**未修改 0171。**
+- 手机：现在跑 m7c0（W2c failed 后仍显示到桌面），无采集；下次测试需用户再进 TWRP（round29w7 脚本可重跑，需用户允许）。
+
+## 前情（12-27 23:55）：**0171 W2c（MHI ready/init → M0 + BHIe 全量 AMSS）本地已生成、dry-run OK；待提交 → CI → build m7c0 → boot 测试**
 - 0171 (`xnu/patches/0171-sweet-wifi-w2c-mhi-bhie.patch`, 22,161,754 B / 137,294 行)：
   * `bsd/dev/sweet_wifi.c`：在 `#include "sweet_wifi_amss.h"` 后加 `#include "sweet_wifi_amss_full.h"`；在 `sweet_wifi_init` 前插入 ~480 行 W2c 段（`w2c` 常量、`struct w2c_context`、`cache_flush`、`ctrl_alloc`、`wsmmu_map_as`、`mhi_write64`、`w2c_wait`、`w2c_event_log`、`w2c_pm_m1`、`w2c_events`、`w2c_poll`、`wifi_final_dump`、`w2c_prepare`、`w2c_ready_m0`、`w2c_bhie`、`mission_mode`）；boot-arg printf 加 `stage >= 5 ? "W2c (W2b + MHI ready/M0 + BHIe amss.bin)"`；`stage >= 5` 且 `sweet_wifi_first_stage()` 成功后跑 `mission_mode()`，成功打 `SWEET WIFI: W2c DONE: the QCA6390 runs its firmware (AMSS), MHI in M0`，失败打 `SWEET WIFI: W2c failed`。
   * 新增 `bsd/dev/sweet_wifi_amss_full.h`：`#define SWEET_WIFI_AMSS_BYTES 4372624u` + `static const uint8_t sweet_wifi_amss_full[SWEET_WIFI_AMSS_BYTES] = {...}`（wifi/amss20.bin sha256 6397b0d0…；0x80000 处不是 ELF → 整份按 9 段 512 KB 经 BHIe 下发）；22,000,103 B / 136,652 行。
