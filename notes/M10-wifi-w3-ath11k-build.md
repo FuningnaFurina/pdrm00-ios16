@@ -81,3 +81,11 @@ Alternative (no binary in git): rerun both scripts on the macOS runner with Xcod
 | `/root/work/w3/{root-mk2.log,apollo-mk.log,verify.sh}` | build logs + verification script |
 
 No source patches were needed to build the object; `mk-ath11k.sh` in the checkout is self-consistent once ld64 and `XNU_SRC` are supplied.
+
+## 5. CI link platform fix (2026-12-28 22:38)
+
+The first CI link with this object failed in the kernel link step (run 52314171455):
+
+    ld: building for macOS, but linking in object file built for iOS, file '.../xnu/prebuilt/ath11k-apollo.o' for architecture arm64
+
+The object from `ld64 -r -platform_version ios 16.5 16.5` carries `LC_BUILD_VERSION platform=ios, minos=16.5`; dxb links with `-mmacosx-version-min=15.0` (`XNU_TARGET_OS_OSX`) and ld64 rejects the mixed platform. Fix: binary-patch the single `LC_BUILD_VERSION` load command (file offset 768) to `platform=macos (1), minos=15.0, sdk=15.0`; bytes are otherwise unchanged. Patched object: 759,792 B, sha256 `a3a148d60b6422c43a8c2ded85c4baffd74985c6c339a894395d51f1a2bd5a6c` (orig `98d25eca...`), committed as `xnu/prebuilt/ath11k-apollo.o`. Verified with `llvm-otool-18 -l` (platform macos, minos 15.0) and `ld64 -arch arm64 -platform_version macos 15.0 15.0 -r` relink test. Generator: `.tmp\patch_ath11k_platform.py`.
