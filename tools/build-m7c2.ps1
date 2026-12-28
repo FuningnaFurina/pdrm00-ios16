@@ -8,7 +8,7 @@ Set-Location $root
 $log = 'logs\build-m7c2.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0175'; $size = 'ART_SIZE_0175'
+$art = '18062576650'; $size = '70700857'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k58'
 New-Item -ItemType Directory -Force $dest | Out-Null

@@ -1,6 +1,18 @@
-# 下一次开工（刷新于 2026-12-28 23:00）
+# 下一次开工（刷新于 2026-12-28 23:31）
 
-## 最新（12-28 23:00）：**0179 = W3 电源钩子（apollo_wifi_power_up/down，1112 B），修 72a05d61 链接最后两个 undefined 符号；已提交待 CI**
+## 最新（12-28 23:31）：**m7c2（k58，含 W3 全链）构建完成：kernel 27,603,776 B sha256 4cfc1dff…f4f772 / md5 EA3A8365…；payload-m7c2.bin 27,031,536 B；`m2-m7c2.img` 99,756,480 B md5 `AC7F05692DDFBC097E70229B05B89D12`；round29w9 已后台等 TWRP（用户进 TWRP 后自动 boot m7c2 + 采 1800 s）**
+- k58 内容：0173 core import + 0174 gic spi + 0175 ipcr（+W3 流程）+ 0176 fw provider（含 amss_full 2.6 MB 头）+ 0177 prebuilt ath11k-apollo.o（macOS 平台二进修正）+ 0178 export gic_v3_irq.h + 0179 power hooks。
+- `tools\build-m7c2.ps1` 已填 artifact `18062576650`/`70700857`；extra `sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1`。
+- 手机仍 root29w4/m7bx 运行中（无 adb）；用户未进 TWRP；后台 job `pwsh-8185b874934245ca` = `tools\round29w9.ps1`（wait adb TWRP 480 min → reboot bootloader → fastboot boot m2-m7c2.img → capture `logs\serial-root29w9.txt` 1800 s），日志 `logs\round29w9.log`；watch job 均已结束。
+- 下一步：用户进 TWRP 后自动 boot m7c2 → 查 `SWEET WIFI: W3 DONE` / `W3 failed` / `sweet wifi: W3:` / `sweet wifi: IPCR:` / `sweet wifi: W2c: MSI` / `sweet wifi: the driver's power up` 日志；W3 若失败按日志继续修（append-only 0180+）。
+
+## 前情（12-28 23:26）：**0179 CI SUCCESS（run 52321215102 attempt 2；首次排队 15 min 被 GitHub 饥饿取消后 rerun）→ xnu-kernel artifact 18062576650（70,700,857 B 真内核）/ xnu-buildtree 18063455301；build-m7c2.ps1 已填占位并启动构建（k58/W3 全链）**
+- 产物：ART 18062576650 `xnu-kernel` SIZE 70,700,857（失败时的空壳是 178,298 B）；ART 18063455301 `xnu-buildtree` SIZE 27,306,996。run 52321215102：23:01:37 排队 → 23:16:31 attempt1 failure（job 161816171587 cancelled，runner 空）→ API rerun → attempt2 23:17:53 in_progress → 23:25:23 success（job 161826170079 build success）。
+- 经验：CI 排队超过 ~15 min 会被 GitHub 自动 cancel（job cancelled runner 空、steps 0）；`.tmp\watch-autorerun.ps1 -Sha <head>` 会检测这种饥饿取消并自动 POST rerun（最多 12 次，日志 `logs\autoci-<sha8>.log`）。
+- 正在构建：`tools\build-m7c2.ps1`（artifact 18062576650/70700857；`$extra = 'sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1'`；WSL mk-touch3.sh m7c2 → payload-m7c2.bin → make-r3-image → m2-m7c2.img），后台 job `pwsh-63ad5f303a1f426c`，日志 `logs\build-m7c2.log` / `logs\build-m7c2-run.log`。
+- 构建完成后：请用户进 TWRP（手机现在 root29w4 iOS 运行中、adb 不可见）→ 跑 `tools\round29w9.ps1`（boot m7c2，capture `logs\serial-root29w9.txt` 1800 s）→ 查 `SWEET WIFI: W3 DONE` / `W3 failed` / `sweet wifi: W3:` / `sweet wifi: IPCR:` 日志。
+
+## 前情（12-28 23:00）：**0179 = W3 电源钩子（apollo_wifi_power_up/down，1112 B），修 72a05d61 链接最后两个 undefined 符号；已提交待 CI**
 - CI run 52317340360（头 `72a05d61`，22:39:36 in_progress → 22:47:35 failure）：0178 生效（pexpert 里 `arm64/gic_v3_irq.h` 找到，0173–0176 全编过、平台修正后的 ath11k-apollo.o 被 ld64 接受），链接只剩 2 个 undefined：`_apollo_wifi_power_up`（← `_bus_power_up` in `ath11k-apollo.o`）与 `_apollo_wifi_power_down`（← `_bus_power_down`）。日志 `.tmp\xnu-72a05d61.clean.log`（47,904,491 字符；并行下载脚本修复后成功：`.tmp\dl-log-parallel.ps1` 参数改 `-OutFile`，文件流变量 `$fsOut`）。产物仍是空壳（xnu-kernel 178,298 B）。
 - **0179 `xnu/patches/0179-sweet-wifi-w3-power-hooks.patch`**（1112 B，36 行；生成器 `.tmp\mk0179.py`：把 w3 树的 `sweet_wifi.c` 先打上 0175 得基线 → 追加两个函数 → difflib → dryrun/apply/identical 全过；工作文件 `/root/work/p179/`，副本 `research/wifi-gen/sweet_wifi_0175_0179.c`）：在 `bsd/dev/sweet_wifi.c` 末尾追加：
   - `int apollo_wifi_power_up(void)`：若 `!wifi_amss || !ipcr_up()` 打印 `sweet wifi: W3: the driver's power up: the chip is not running AMSS (%d) or IPCR (%d)` 并返回 `ENXIO`；否则返回 0。理由：sweet_wifi_init() 在 apollo_lx_prepare() 之前已把芯片带到 mission mode 并完成 ipcr_start，ath11k 的 `bus_power_up`（hif ops，lx_bus_pci.c:577）只是幂等确认，不在这里重跑 W1–W2c（0175 的 wifi_amss/ipcr.up 是单一所有者状态）。
