@@ -1,0 +1,122 @@
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -1523,6 +1523,7 @@
+ 	say("sweet wifi: W2b: PCI command %#x; before: execution environment %u (%s), MHI state %u%s%s, MHICTRL %#x, BHI status %#x, serial "
+ 	    "number %#x\n", command & 0xffff, ee, execution_environment(ee), mhi >> 8 & 0xff, (mhi & 1) ? ", ready" : "",
+ 	    (mhi & 4) ? ", SYSTEM ERROR" : "", rd(bar + MHI_CTRL), rd(bhi_base + BHI_STATUS), rd(bhi_base + BHI_SERIALNU));
++	w2c_msi_setup();                /* ath11k_pci_msi_enable() comes before ath11k_mhi_start(): the chip's MSI is on before the BHI load */
+ 	session = ((uint32_t)mach_absolute_time() & 0x3fffffff) | 1;
+ 	say("sweet wifi: W2b: BHI: image at %#llx, %#x bytes, session %#x\n", WIFI_ADDRESSES, FIRST_STAGE, session);
+ 	sweet_wifi_hold("the BHI registers and the doorbell: the chip reads the image");
+@@ -1648,6 +1649,13 @@
+ #define W2C_TO_DEVICE           1u
+ #define W2C_FROM_DEVICE         2u
+ #define W2C_WAIT_US             20000000ull
++#define W2C_MSI_DOORBELL        0x17a10000ull   /* the 4K page of GICD_SETSPI_NSR: 0x17a10040 */
++#define W2C_MSI_SETSPI          0x40
++#define W2C_MSI_INTID           800
++#define W2C_MSI_VECTORS         3
++#define W2C_MSI_WANT_LOG2       5
++#define PCI_CAP_MSI             0x05
++#define PTE_DEVICE              (2ull << 2)     /* AttrIdx 2 = Device-nGnRE (SMMU_MAIR0 0x04) */
+ #define W2C_PKT_CMD_COMPLETION  0x21
+ #define W2C_PKT_STATE_CHANGE    0x20
+ #define W2C_PKT_EE              0x40
+@@ -1678,6 +1686,7 @@
+ 	unsigned dumped;
+ 	bool told, outside;
+ 	volatile bool dead;
++	volatile uint32_t msi_cap;      /* the MSI capability offset in config space, once written */
+ } w2c;
+ 
+ static volatile bool w2c_m2;
+@@ -1782,6 +1791,78 @@
+ w2c_wait(void)
+ {
+ 	sleep_ms(10);
++}
++
++/*
++ * The chip's MSI: the PCIe side only.  Ported from apollo's w2c_msi_setup(): the PCI capability (address = the doorbell page mapped
++ * in the chip's SMMU context, data = INTID 800, up to 3 vectors, enable), INTx off.  This kernel has no gic_v3_spi_attach(): nobody
++ * receives the interrupt; W2c polls, so w2c_wait() still sleeps 10 ms.
++ */
++static bool
++w2c_msi_setup(void)
++{
++	uint32_t origin = rd(conf + 0x34) & 0xfc, cap = origin, word = 0, control, mmc, vectors, data_at, command;
++	uint64_t iova = 0, address;
++	unsigned hops;
++	bool wide;
++
++	if (w2c.msi_cap != 0) {
++		return true;
++	}
++	for (hops = 0; cap != 0 && hops < 48; hops++) {
++		word = rd(conf + cap);
++		if ((word & 0xff) == PCI_CAP_MSI) {
++			break;
++		}
++		cap = word >> 8 & 0xfc;
++	}
++	if (cap == 0 || (word & 0xff) != PCI_CAP_MSI) {
++		say("sweet wifi: W2c: no MSI capability in the chip's list (it starts at %#x): polling only\n", origin);
++		return false;
++	}
++	control = word >> 16;
++	mmc = control >> 1 & 7;
++	wide = (control & 0x80) != 0;
++	vectors = 1u << mmc;
++	say("sweet wifi: W2c: MSI capability at conf+%#x: control %#x (%s, up to %u vectors%s, %s), address %#x\n", cap, control,
++	    (control & 1) ? "enabled" : "disabled", vectors, (control & 0x100) ? ", per-vector masks" : "",
++	    wide ? "64-bit" : "32-bit address", rd(conf + cap + 4));
++	if (vectors < W2C_MSI_VECTORS) {
++		say("sweet wifi: W2c: the chip allows %u vectors, MHI needs %u: polling only\n", vectors, W2C_MSI_VECTORS);
++		return false;
++	}
++	if (mmc > W2C_MSI_WANT_LOG2) {
++		mmc = W2C_MSI_WANT_LOG2;
++		vectors = 1u << mmc;
++	}
++	if (!wsmmu_map_as(0, W2C_MSI_DOORBELL, 4096, WIFI_PTE | PTE_DEVICE, &iova)) {
++		return false;
++	}
++	address = iova + W2C_MSI_SETSPI;
++	if (!wide && (address >> 32)) {
++		say("sweet wifi: W2c: the chip's MSI address is 32 bits, the doorbell's address %#llx is not: polling only\n", address);
++		return false;
++	}
++	say("sweet wifi: W2c: the MSI doorbell page %#llx is mapped at %#llx (device memory); the chip gets address %#llx, data %u (INTID of vector 0), "
++	    "%u vectors; no GIC handler (polling only)\n", W2C_MSI_DOORBELL, iova, address, W2C_MSI_INTID, vectors);
++	sweet_wifi_hold("the chip's MSI capability and PCI command register are written");
++	data_at = cap + (wide ? 0xc : 0x8);
++	wr(conf + cap + 4, (uint32_t)address);
++	if (wide) {
++		wr(conf + cap + 8, (uint32_t)(address >> 32));
++	}
++	wr(conf + data_at, W2C_MSI_INTID);
++	if (control & 0x100) {
++		wr(conf + data_at + 4, 0);      /* per-vector mask bits: all vectors open */
++	}
++	command = rd(conf + 0x04);
++	wr(conf + 0x04, (command & 0xffff) | 1u << 10);         /* INTx disable */
++	control = (control & ~(7u << 4)) | mmc << 4 | 1;        /* MME and enable */
++	w2c.msi_cap = cap;
++	wr(conf + cap, (word & 0xffff) | control << 16);
++	say("sweet wifi: W2c: MSI enabled (PCIe): control %#x, address %#x %#x, data %#x, command %#x\n", rd(conf + cap) >> 16, rd(conf + cap + 4),
++	    wide ? rd(conf + cap + 8) : 0, rd(conf + data_at) & 0xffff, rd(conf + 0x04) & 0xffff);
++	return true;
+ }
+ 
+ static void
+@@ -2152,6 +2233,9 @@
+ 		say("sweet wifi: W2c: W2b's state is not there\n");
+ 		return false;
+ 	}
++	if (w2c.msi_cap == 0) {
++		w2c_msi_setup();                /* (first_stage() did it already; its failure is not W2c's: the polls go on) */
++	}
+ 	if (!w2c_ready_m0()) {
+ 		return false;
+ 	}

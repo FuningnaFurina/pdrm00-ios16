@@ -1,6 +1,14 @@
-# 下一次开工（刷新于 2026-12-28 01:02）
+# 下一次开工（刷新于 2026-12-28 19:49）
 
-## 最新（12-28 01:02）：**用户 01:00 说「我要睡觉了，你停下吧」→ 已停掉 round29w7 及所有后台任务。m7c0/0171 真机结果已出来：W2b 通过，W2c 失败（MHI 不到 READY）**
+## 最新（12-28 19:49）：**0172（sweet_wifi：补 MSI 设置，0171 遗漏）已生成并提交，等 CI → build m7c1 → round29w8**
+- 19:37 用户 m32039：「继续吧，我把手机进twrp了，话说怎么没见你开几个子代理…」；`adb devices` = `7a9ba189 recovery product:PDRM00`（在 TWRP）。
+- 对照 apollo `hakios.apollo_pcie.c`（行 ~1950–2025 `w2c_msi_setup`；first_stage ~1575；mission_mode ~2787 `if (!w2c.msi_attached) w2c_msi_setup()`；w2c_ready_m0 内 `w2c_rddm_prepare()`）发现我们 0171 的 W2c 缺了 MSI 设置（和 RDDM prepare）：apollo 在 **first_stage() 里 BHI 加载之前** 就调用 `w2c_msi_setup()`（注释：ath11k_pci_msi_enable() 在 ath11k_mhi_start() 之前）；我们的 `sweet_wifi_first_stage()` 里没有，`mission_mode()` 里也没有。
+- 0172 patch：`xnu/patches/0172-sweet-wifi-w2c-msi.patch`（5,176 B）；在 `bsd/dev/sweet_wifi.c`：加 `W2C_MSI_DOORBELL 0x17a10000ull / W2C_MSI_SETSPI 0x40 / W2C_MSI_INTID 800 / W2C_MSI_VECTORS 3 / W2C_MSI_WANT_LOG2 5 / PCI_CAP_MSI 0x05 / PTE_DEVICE (2ull<<2)`；`w2c` 结构加 `volatile uint32_t msi_cap;`；`mhi_write64`/`w2c_wait` 之后插 `w2c_msi_setup()`（**只做 PCIe 侧**：扫 PCI 能力链找 MSI cap（conf+0x34 起，≤48 跳），读 control（mmc/wide），要求 vectors≥3，`wsmmu_map_as(0, 0x17a10000, 4096, WIFI_PTE|PTE_DEVICE,&iova)` 映射 doorbell 页，写 address=iova+0x40（低/高 32）、data=800、per-vector mask 清零，PCI command |= 1<<10（INTx disable），control = MME(≤5)+enable，`w2c.msi_cap = cap`，写回 conf+cap；**无 gic_v3_spi_attach**（我们 x158 没有该符号），`w2c.msi_cap` 仅用于“做过”标记；轮询照旧）；`sweet_wifi_first_stage()` 在 `session = ((uint32_t)mach_absolute_time() & 0x3fffffff) | 1;` 之前调 `w2c_msi_setup();`；`mission_mode()` 在 `if (bhi_base == 0 || !wsmmu.on){…}` 之后 `if (w2c.msi_cap == 0) w2c_msi_setup();`。注意 0168 早已在文件顶部（chip_window 附近）有前向声明 `static bool w2c_msi_setup(void);`。
+- 生成器 `.tmp\mk0172.py`（WSL python3 跑，先 `orig-0172/sweet_wifi.c` 备份 88,451 B；x158 树 `sweet_wifi.c` 现 92,184 B 2,324 行；`research/wifi-gen/sweet_wifi.c` 同步）；dry-run/apply 0，identical=True。
+- 子代理（用户 m32039 允许）：`w3-gap-survey`（W3 依赖调查 → 写 `notes/M10-wifi-w3-gaps.md`）、`w2c-diff-review`（对照 apollo W2b/W2c 的逐项 diff 与 MSI/RDDM 影响 → 写 `notes/M10-wifi-w2c-diff.md`）；已在 19:43 启动。等报告可复核 0172/再补 RDDM prepare。
+- 手机：TWRP（7a9ba189 recovery），无采集、无其它 job。下一步：提交 0172 → 等 xnu CI → `tools\build-m7c1.ps1`（k57，extra sweet_wifi=5）→ `tools\round29w8.ps1`（boot m2-m7c1.img，capture root29w8 1800 s）→ 看 `sweet wifi: W2c: MSI capability …`、`MSI enabled (PCIe)`、`the chip took the first stage`、`READY`、`SBL`、`BHIe`、`EE=2`、`W2c DONE`。
+
+## 旧（12-28 01:02）：**用户 01:00 说「我要睡觉了，你停下吧」→ 已停掉 round29w7 及所有后台任务。m7c0/0171 真机结果已出来：W2b 通过，W2c 失败（MHI 不到 READY）**
 - round29w7 实际在 **00:40:09** 用 fastboot boot 了 m2-m7c0.img（用户进了 TWRP），capture 跑到 01:01（被中止），日志 `logs\serial-root29w7.txt`（351,174 B）。关键行：
   * `sweet wifi: W2b: the chip took the first stage after 51 ms: BHI status 0xae9ef6b1`、`SWEET WIFI: W2b DONE …`
   * `sweet wifi: W2c: MHISTATUS readable after 0 ms (0 reads all ones): 0`、`sweet wifi: W2c: waiting for READY +0 ms: execution environment 0 (PBL (the boot ROM: waiting for its first image)), MHI state 0 (MHISTATUS 0), BHI status 0xffffffff`
