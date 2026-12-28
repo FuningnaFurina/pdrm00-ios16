@@ -1,0 +1,428 @@
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -51,6 +51,7 @@
+ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
++osfmk/arm64/gic_v3_irq.c		standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+diff --git a/osfmk/arm64/gic_v3_irq.h b/osfmk/arm64/gic_v3_irq.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/gic_v3_irq.h
+@@ -0,0 +1,70 @@
++/*
++ * GICv3 shared peripheral interrupt (SPI) support for SWEET.
++ *
++ * SWEET's GIC is initialised in pe_init_fiq() (Group 1 NS, IRQs taken through
++ * sleh_irq()); this adds the driver-facing part: a small registry of SPIs
++ * whose handlers are called from sleh_irq() before the interrupt is ended.
++ *
++ * The API follows HakiOS-apollo's gic_v3_irq.c (used by its Wi-Fi MSI code):
++ *
++ *   gic_v3_spi_attach(intid, edge, handler, context)  -> KERN_SUCCESS / error
++ *   gic_v3_spi_mask(intid)                             -> mask an SPI
++ *   gic_v3_spi_unmask(intid)                           -> re-enable an attached SPI
++ *   gic_v3_spi_detach(intid)                           -> mask, forget, wait for handler
++ *   gic_v3_spi_count(intid)                            -> handler invocations since attach
++ *
++ * A handler runs in interrupt context, with interrupts masked, before the
++ * interrupt is EOI'd. Attach/detach/unmask/count are for thread context
++ * (mask may also be called from the handler itself). Only SPIs (INTIDs
++ * 32..1019) can be attached. Attach routes the SPI to the processor it runs
++ * on, as apollo does.
++ */
++#ifndef _ARM64_GIC_V3_IRQ_H_
++#define _ARM64_GIC_V3_IRQ_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/cdefs.h>
++#include <mach/kern_return.h>
++#include <mach/vm_types.h>
++
++__BEGIN_DECLS
++
++typedef void (*gic_v3_spi_handler_t)(void *context, uint32_t intid);
++
++#define GIC_V3_SPI_INTID_FIRST  32u
++#define GIC_V3_SPI_INTID_END    1020u   /* exclusive */
++
++/*
++ * Attach an edge- or level-triggered Group 1 NS SPI and enable it. Returns
++ * KERN_INVALID_ARGUMENT (bad INTID, NULL handler, no GIC), KERN_NAME_EXISTS
++ * (already attached), KERN_RESOURCE_SHORTAGE (registry full) or KERN_SUCCESS.
++ */
++kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    gic_v3_spi_handler_t handler, void *context);
++
++/* Mask an SPI (GICD_ICENABLER + RWP). Safe for any value and before attach. */
++void gic_v3_spi_mask(uint32_t intid);
++
++/* Re-enable an attached SPI. No-op unless that INTID is currently attached. */
++void gic_v3_spi_unmask(uint32_t intid);
++
++/* Mask, drop pending, release the slot and wait for a running handler to finish. */
++void gic_v3_spi_detach(uint32_t intid);
++
++/* Handler invocations since attach; 0 if this INTID is not attached. */
++uint64_t gic_v3_spi_count(uint32_t intid);
++
++/*
++ * Called by sleh_irq() for an interrupt that is neither the timer nor an IPI.
++ * Returns true when an attached handler ran (or is about to run), false when
++ * nobody owns the SPI. Interrupt context only.
++ */
++bool gic_v3_spi_handle(uint32_t intid);
++
++/* Mapped GIC distributor base from pe_fiq.c; 0 before pe_init_fiq() has run. */
++vm_offset_t gic_v3_distributor_base(void);
++
++__END_DECLS
++
++#endif /* _ARM64_GIC_V3_IRQ_H_ */
+diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -0,0 +1,280 @@
++/*
++ * GICv3 shared peripheral interrupt (SPI) support for SWEET.
++ *
++ * SWEET already brings up the GIC in pe_init_fiq(): the distributor and
++ * redistributors are mapped, Group 1 NS is enabled, and all interrupts
++ * (including the timer) arrive as IRQs through sleh_irq(). This file adds the
++ * one piece that is still missing for devices: a registry of SPIs with
++ * handlers called from sleh_irq() before the interrupt is EOI'd.
++ *
++ * A port of the SPI part of HakiOS-apollo's osfmk/arm64/gic_v3_irq.c (the
++ * generic GICv3 driver for the Mi 10T), trimmed to what SWEET needs: no
++ * redistributor setup, no timer, no SGIs/PSCI. The API, the slot table and
++ * the edge/level configuration are the same, so the Wi-Fi MSI code ported
++ * from apollo can attach INTID 800..802 with edge=true.
++ *
++ * The distributor base comes from pe_fiq.c (gic_v3_distributor_base()); the
++ * only other wiring is the dispatch call in sleh_irq().
++ */
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <arm64/gic_v3_irq.h>
++#include <kern/locks.h>
++#include <mach/kern_return.h>
++#include <mach/vm_types.h>
++#include <os/atomic_private.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET) && HAS_GIC_V3
++
++/*
++ * GICD_CTLR and GICD_CTLR_RWP come from SWEET.h (through board_config.h).
++ * The remaining distributor registers are private to this file.
++ */
++#define GICD_IGROUPR(n)         (0x0080u + 4u * (n))
++#define GICD_ISENABLER(n)       (0x0100u + 4u * (n))
++#define GICD_ICENABLER(n)       (0x0180u + 4u * (n))
++#define GICD_ICPENDR(n)         (0x0280u + 4u * (n))
++#define GICD_ICACTIVER(n)       (0x0380u + 4u * (n))
++#define GICD_IPRIORITYR(n)      (0x0400u + (n))
++#define GICD_ICFGR(n)           (0x0c00u + 4u * (n))
++#define GICD_IGRPMODR(n)        (0x0d00u + 4u * (n))
++#define GICD_IROUTER(n)         (0x6000u + 8u * (n))
++
++#define GIC_SPI_SLOTS           48u
++#define GIC_SPI_PRIORITY        0xa0u
++
++/*
++ * One attached SPI. A slot is filled before its interrupt is enabled and
++ * emptied after it is disabled and no handler of it is running any more, so
++ * the IRQ path can scan the table without taking the lock.
++ */
++struct gic_spi_slot {
++	uint32_t intid;                         /* 0: free */
++	gic_v3_spi_handler_t handler;
++	void *context;
++	uint32_t busy;                          /* handler invocations in progress */
++	uint64_t count;                         /* invocations since attach */
++};
++
++static struct gic_spi_slot gic_spi_slots[GIC_SPI_SLOTS];
++
++static LCK_GRP_DECLARE(gic_spi_lck_grp, "gic-spi");
++static LCK_SPIN_DECLARE(gic_spi_lock, &gic_spi_lck_grp);
++
++static inline uint32_t
++gicd_read32(vm_offset_t base, uint32_t offset)
++{
++	return *(volatile uint32_t *)(base + offset);
++}
++
++static inline void
++gicd_write32(vm_offset_t base, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(base + offset) = value;
++}
++
++static void
++gic_distributor_settle(vm_offset_t base)
++{
++	while (gicd_read32(base, GICD_CTLR) & GICD_CTLR_RWP) {
++		/* wait for the distributor to accept the write */
++	}
++}
++
++static void
++gic_spi_enable(vm_offset_t base, uint32_t intid)
++{
++	gicd_write32(base, GICD_ISENABLER(intid / 32), 1u << (intid % 32));
++}
++
++/*
++ * An attached SPI: its handler is called in this context (interrupts are
++ * masked and the interrupt has been acknowledged but not yet EOI'd). false:
++ * nobody has this interrupt ID.
++ */
++bool
++gic_v3_spi_handle(uint32_t intid)
++{
++	for (unsigned int i = 0; i < GIC_SPI_SLOTS; i++) {
++		struct gic_spi_slot *spi = &gic_spi_slots[i];
++
++		/*
++		 * seq_cst pair with the intid = 0 store and busy load in
++		 * gic_v3_spi_detach(): once detach() returns, a callback that
++		 * has not started yet must observe the cleared slot.
++		 */
++		if (os_atomic_load(&spi->intid, seq_cst) == intid) {
++			os_atomic_inc(&spi->busy, seq_cst);
++			if (os_atomic_load(&spi->intid, seq_cst) == intid) {
++				spi->count++;
++				spi->handler(spi->context, intid);
++			}
++			os_atomic_dec(&spi->busy, seq_cst);
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++gic_v3_spi_mask(uint32_t intid)
++{
++	vm_offset_t base = gic_v3_distributor_base();
++
++	if (base != 0 && intid >= GIC_V3_SPI_INTID_FIRST && intid < GIC_V3_SPI_INTID_END) {
++		gicd_write32(base, GICD_ICENABLER(intid / 32), 1u << (intid % 32));
++		gic_distributor_settle(base);
++	}
++}
++
++/*
++ * Re-enable an SPI that a driver has attached. Enabling an INTID nobody owns
++ * would leave an interrupt storming with no handler, so this is a no-op for
++ * an unattached INTID (attach() enables the interrupt itself).
++ */
++void
++gic_v3_spi_unmask(uint32_t intid)
++{
++	vm_offset_t base = gic_v3_distributor_base();
++
++	if (base == 0 || intid < GIC_V3_SPI_INTID_FIRST || intid >= GIC_V3_SPI_INTID_END) {
++		return;
++	}
++
++	lck_spin_lock(&gic_spi_lock);
++	for (unsigned int i = 0; i < GIC_SPI_SLOTS; i++) {
++		if (os_atomic_load(&gic_spi_slots[i].intid, acquire) == intid) {
++			gic_spi_enable(base, intid);
++			break;
++		}
++	}
++	lck_spin_unlock(&gic_spi_lock);
++}
++
++/*
++ * A driver takes an SPI: edge- or level-triggered, Group 1 NS, the default
++ * priority, routed to the processor this runs on, and enabled. Thread
++ * context. The handler runs in interrupt context before the interrupt is
++ * ended; a level-triggered handler has to quiet its source (or mask the
++ * interrupt) before returning.
++ */
++kern_return_t
++gic_v3_spi_attach(uint32_t intid, bool edge, gic_v3_spi_handler_t handler, void *context)
++{
++	vm_offset_t base = gic_v3_distributor_base();
++	struct gic_spi_slot *slot = NULL;
++	uint64_t mpidr;
++	uint32_t config;
++
++	if (base == 0 || intid < GIC_V3_SPI_INTID_FIRST || intid >= GIC_V3_SPI_INTID_END ||
++	    handler == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	lck_spin_lock(&gic_spi_lock);
++	for (unsigned int i = 0; i < GIC_SPI_SLOTS; i++) {
++		struct gic_spi_slot *candidate = &gic_spi_slots[i];
++		uint32_t attached = os_atomic_load(&candidate->intid, relaxed);
++
++		if (attached == intid) {
++			lck_spin_unlock(&gic_spi_lock);
++			return KERN_NAME_EXISTS;
++		}
++		if (slot == NULL && attached == 0 &&
++		    os_atomic_load(&candidate->busy, relaxed) == 0) {
++			slot = candidate;
++		}
++	}
++	if (slot == NULL) {
++		lck_spin_unlock(&gic_spi_lock);
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	/*
++	 * Keep the interrupt masked while its configuration changes, clear any
++	 * stale pending/active state, and publish the slot only when complete.
++	 */
++	gic_v3_spi_mask(intid);
++	gicd_write32(base, GICD_ICPENDR(intid / 32), 1u << (intid % 32));
++	gicd_write32(base, GICD_ICACTIVER(intid / 32), 1u << (intid % 32));
++	gicd_write32(base, GICD_IGROUPR(intid / 32),
++	    gicd_read32(base, GICD_IGROUPR(intid / 32)) | (1u << (intid % 32)));
++	gicd_write32(base, GICD_IGRPMODR(intid / 32),
++	    gicd_read32(base, GICD_IGRPMODR(intid / 32)) & ~(1u << (intid % 32)));
++	*(volatile uint8_t *)(base + GICD_IPRIORITYR(intid)) = GIC_SPI_PRIORITY;
++
++	config = gicd_read32(base, GICD_ICFGR(intid / 16));
++	config &= ~(3u << ((intid % 16) * 2));
++	config |= (edge ? 2u : 0u) << ((intid % 16) * 2);
++	gicd_write32(base, GICD_ICFGR(intid / 16), config);
++
++	/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0], IRM clear. */
++	mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	*(volatile uint64_t *)(base + GICD_IROUTER(intid)) =
++	    (mpidr & 0xff00000000ull) | (mpidr & 0xffffffull);
++	gic_distributor_settle(base);
++
++	slot->handler = handler;
++	slot->context = context;
++	slot->count = 0;
++	os_atomic_store(&slot->intid, intid, release);
++	gic_spi_enable(base, intid);
++	lck_spin_unlock(&gic_spi_lock);
++
++	return KERN_SUCCESS;
++}
++
++/*
++ * Give an SPI back: disabled, nothing pending, and no handler of it running
++ * when this returns. Safe when it was never attached (or was already
++ * detached): the mask and pending clear are harmless, and the slot scan
++ * simply finds nothing.
++ */
++void
++gic_v3_spi_detach(uint32_t intid)
++{
++	vm_offset_t base = gic_v3_distributor_base();
++	unsigned int found = GIC_SPI_SLOTS;
++
++	gic_v3_spi_mask(intid);
++	if (base == 0 || intid < GIC_V3_SPI_INTID_FIRST || intid >= GIC_V3_SPI_INTID_END) {
++		return;
++	}
++	gicd_write32(base, GICD_ICPENDR(intid / 32), 1u << (intid % 32));
++
++	lck_spin_lock(&gic_spi_lock);
++	for (unsigned int i = 0; i < GIC_SPI_SLOTS; i++) {
++		if (os_atomic_load(&gic_spi_slots[i].intid, seq_cst) == intid) {
++			os_atomic_store(&gic_spi_slots[i].intid, 0, seq_cst);
++			found = i;
++			break;
++		}
++	}
++	lck_spin_unlock(&gic_spi_lock);
++
++	if (found != GIC_SPI_SLOTS) {
++		while (os_atomic_load(&gic_spi_slots[found].busy, seq_cst) != 0) {
++			/* a handler of this SPI on another processor is finishing */
++		}
++	}
++}
++
++uint64_t
++gic_v3_spi_count(uint32_t intid)
++{
++	uint64_t count = 0;
++
++	lck_spin_lock(&gic_spi_lock);
++	for (unsigned int i = 0; i < GIC_SPI_SLOTS; i++) {
++		if (os_atomic_load(&gic_spi_slots[i].intid, acquire) == intid) {
++			count = gic_spi_slots[i].count;
++			break;
++		}
++	}
++	lck_spin_unlock(&gic_spi_lock);
++	return count;
++}
++
++#endif /* defined(SWEET) && HAS_GIC_V3 */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -76,6 +76,7 @@
+ 
+ 
+ #include <arm64/platform_error_handler.h>
++#include <arm64/gic_v3_irq.h>
+ 
+ #if KASAN_TBI
+ #include <san/kasan.h>
+@@ -1882,11 +1883,16 @@
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (gic_v3_spi_handle(intid)) {
++			/* an attached SPI: gic_v3_irq.c has called its handler */
++		} else if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub,
+ 			    intid);
++		} else if (intid >= GIC_V3_SPI_INTID_FIRST && intid < GIC_V3_SPI_INTID_END) {
++			/* nobody owns this SPI: mask it so it cannot storm */
++			gic_v3_spi_mask(intid);
+ 		}
+ 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+ 	}
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -11,6 +11,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#include <arm64/gic_v3_irq.h>
+ 
+ 
+ #if HAS_GIC_V3
+@@ -222,6 +223,16 @@
+ 	__builtin_arm_isb(ISB_SY);
+ #endif /* SWEET */
+ }
++
++/*
++ * The mapped GIC distributor, for the SPI registry in gic_v3_irq.c. Zero
++ * until the boot processor has run pe_init_fiq().
++ */
++vm_offset_t
++gic_v3_distributor_base(void)
++{
++	return gicd_base;
++}
+ #else
+ void
+ pe_init_fiq()

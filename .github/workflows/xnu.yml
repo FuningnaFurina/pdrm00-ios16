@@ -19,6 +19,7 @@ on:
     branches: [main, pdx203]
     paths:
       - "xnu/patches/**"
+      - "xnu/prebuilt/**"
       - ".github/workflows/xnu.yml"
 
 concurrency:
@@ -74,6 +75,7 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
+          HAKIOS_OBJECTS: ${{ github.workspace }}/xnu/prebuilt/ath11k-apollo.o
         run: bash build.sh
 
       - name: Package build tree for local compiles
@@ -124,4 +126,5 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
 

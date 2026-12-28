@@ -1,0 +1,1125 @@
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -12,12 +12,15 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <vm/memory_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/hakios.apollo_wifi.h>
+ #include <sys/systm.h>
+ #include <vm/vm_kern.h>
+ #include "sweet_wifi_amss.h"
+@@ -26,6 +29,15 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ 
++/*
++ * W3: provided outside this file once patches 0173 (hakios.apollo_wifi.h, the lx/qrtr driver and the GICv3 SPI patch) are in;
++ * the x158 headers do not declare them yet.  thread_terminate: the same extern sweet_adsp.c uses.
++ */
++extern kern_return_t thread_terminate(thread_t thread);
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
++extern void gic_v3_spi_mask(uint32_t intid);
++extern void gic_v3_spi_detach(uint32_t intid);
++
+ static int say(const char *format, ...) __printflike(1, 2);
+ 
+ static int
+@@ -79,6 +91,19 @@
+ LCK_MTX_DECLARE(sweet_wifi_tcs_lock, &sweet_wifi_lck_grp);
+ static LCK_SPIN_DECLARE(sweet_wifi_gcc_vote_lock, &sweet_wifi_lck_grp);
+ 
++/*
++ * W3 (IPCR + the driver glue): what those layers share with W1/W2c.  wifi_link_alive says the link is up and may be touched
++ * (cleared in sweet_wifi_quiesce() before PERST# drops); wifi_amss says mission mode is running.  The page tables of the SMMU
++ * keep using sweet_wifi_tcs_lock (wsmmu_map_as()).
++ */
++static volatile bool wifi_link_alive;
++static volatile bool wifi_amss;
++static LCK_MTX_DECLARE(sweet_wifi_ev_lock, &sweet_wifi_lck_grp);        /* the event rings and the IPCR receive ring */
++static LCK_MTX_DECLARE(sweet_wifi_ipcr_tx_lock, &sweet_wifi_lck_grp);   /* apollo_ipcr_send(): the bounce buffer and the UL ring */
++static LCK_MTX_DECLARE(sweet_wifi_ipcr_cmd_lock, &sweet_wifi_lck_grp);  /* one command on the command ring at a time */
++static LCK_SPIN_DECLARE(sweet_wifi_chip_lock, &sweet_wifi_lck_grp);     /* apollo_wifi_read32/write32(): the window register and the access */
++static LCK_SPIN_DECLARE(sweet_wifi_wake_lock, &sweet_wifi_lck_grp);     /* the wake doorbell (MHI dev_wake) */
++
+ static void
+ sweet_wifi_gcc_vote(vm_offset_t vote_register, uint32_t bits)
+ {
+@@ -850,6 +875,7 @@
+ static void wifi_rddm_collect(const char *why);
+ static bool w2c_rddm_prepare(void);
+ static bool w2c_msi_setup(void);
++static void w2c_msi_mask(void);
+ 
+ static bool
+ chip_window_ok(void)
+@@ -1170,7 +1196,14 @@
+ 	if (!started) {
+ 		return;
+ 	}
++	/*
++	 * W3: stop the chip's BAR writers (the IPCR threads check wifi_link_alive) and mask its MSI at the GIC before the link and
++	 * PERST# go; w2c_msi_mask() does nothing when no capability was written or no INTID was attached.
++	 */
++	wifi_link_alive = false;
++	wifi_amss = false;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	w2c_msi_mask();
+ 	/* PARF only when it was clocked: a register of an unclocked block hangs the bus. */
+ 	if (clocked && parf != 0) {
+ 		wr(parf + PARF_LTSSM, rd(parf + PARF_LTSSM) & ~(1u << 8));
+@@ -1226,6 +1259,7 @@
+ 	if (!link_on()) {
+ 		goto off;
+ 	}
++	wifi_link_alive = true;
+ 	say("sweet wifi: W1 DONE: the QCA6390 is on PCIe0, link up, configuration space readable\n");
+ 	return 0;
+ off:
+@@ -1657,8 +1691,21 @@
+ #define PCI_CAP_MSI             0x05
+ #define PTE_DEVICE              (2ull << 2)     /* AttrIdx 2 = Device-nGnRE (SMMU_MAIR0 0x04) */
+ #define W2C_PKT_CMD_COMPLETION  0x21
++#define W2C_PKT_TX_EVENT        0x22
+ #define W2C_PKT_STATE_CHANGE    0x20
+ #define W2C_PKT_EE              0x40
++#define W2C_EV_CC_SUCCESS       1u
++#define W2C_EV_CC_EOT           2u
++#define W2C_EV_CC_OVERFLOW      3u
++#define W2C_EV_CC_EOB           4u
++#define W2C_TRE_TYPE_TRANSFER   2u
++#define W2C_CMD_RESET_CHAN      16u
++#define W2C_CMD_STOP_CHAN       17u
++#define W2C_CMD_START_CHAN      18u
++#define MHI_CRDB_LOWER          0x70
++#define MHI_DEV_WAKE_DB         127
++#define IPCR_UL                 20
++#define IPCR_DL                 21
+ #define W2C_EVENT_LOG_MOST      200
+ #define W2C_CTRL_PAGES          8
+ #define W2C_OFF_CHAN            0x0000
+@@ -1685,11 +1732,27 @@
+ 	volatile bool rings;
+ 	unsigned dumped;
+ 	bool told, outside;
+-	volatile bool dead;
++	uint64_t msi_address;           /* the address the chip writes for an MSI (the doorbell page + SETSPI) */
++	bool msi_attached;              /* the three SPIs were attached at the GIC */
++	bool msi_on;                    /* the capability is enabled and the SPIs are attached: w2c_wait() sleeps on the interrupt */
++	uint32_t seen[W2C_MSI_VECTORS]; /* the w2c_hits values already told in the log */
+ 	volatile uint32_t msi_cap;      /* the MSI capability offset in config space, once written */
+ } w2c;
+ 
+ static volatile bool w2c_m2;
++static volatile uint32_t w2c_hits[W2C_MSI_VECTORS];     /* MSI interrupts taken, per vector (the handler is apollo's wifi_msi) */
++static volatile uint32_t w2c_wake;                      /* the event w2c_wait() sleeps on (thread_wakeup(&w2c_wake) from the handler) */
++static volatile bool wifi_dead;                         /* the firmware crashed (or the link is going): no register access, doorbell or send */
++
++/* The crash, once: from here no register of the chip is touched except by the RDDM collection (not ported: only BHI/BHIe would be) */
++static void
++wifi_mark_dead(const char *why)
++{
++	if (!__sync_bool_compare_and_swap(&wifi_dead, false, true)) {
++		return;
++	}
++	say("sweet wifi: THE FIRMWARE HAS CRASHED (%s): no more register access, doorbells or sends; a reboot is needed\n", why);
++}
+ 
+ static void
+ cache_flush(vm_offset_t address, size_t bytes)
+@@ -1782,21 +1845,80 @@
+ static void
+ mhi_write64(vm_offset_t low_register, uint64_t value)
+ {
++	if (!wifi_link_alive) {
++		return;
++	}
+ 	__asm__ volatile ("dsb sy");
+ 	wr(bar + low_register + 4, (uint32_t)(value >> 32));
+ 	wr(bar + low_register, (uint32_t)value);
+ }
+ 
++/* IPCR (W3, further down): what the power-management and event paths of W2c call into */
++static bool ipcr_up(void);
++static bool ipcr_cmd_pending(void);
++static bool ipcr_event(unsigned ring, uint64_t index, const volatile uint32_t *tre);
++static void ipcr_channel_db(unsigned n, uint64_t value);
++static bool mhi_wake_is_held(void);
++static void mhi_wake_reassert(void);
++
++/* The MSI handler: count the vector, wake the event thread (apollo's wifi_msi; the GICv3 SPI dispatch, 0174) */
++static void
++w2c_msi_arrived(void *context, uint32_t intid)
++{
++	(void)context;
++	if (intid >= W2C_MSI_INTID && intid < W2C_MSI_INTID + W2C_MSI_VECTORS) {
++		__atomic_fetch_add(&w2c_hits[intid - W2C_MSI_INTID], 1, __ATOMIC_RELAXED);
++	}
++	thread_wakeup((event_t)&w2c_wake);
++}
++
++/* Sleep until an MSI comes in (the handler wakes us): 10 ms at most; when MSI is not on, the plain 10 ms polling step */
+ static void
+ w2c_wait(void)
+ {
+-	sleep_ms(10);
++	if (!w2c.msi_on) {
++		sleep_ms(10);
++		return;
++	}
++	assert_wait_timeout((event_t)&w2c_wake, THREAD_UNINT, 10, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* The three INTIDs masked and the chip's MSI disabled (apollo's w2c_msi_mask: no lock, no sleep, no log) */
++static void
++w2c_msi_mask(void)
++{
++	uint32_t cap = w2c.msi_cap;
++
++	if (w2c.msi_attached) {
++		for (unsigned n = 0; n < W2C_MSI_VECTORS; n++) {
++			gic_v3_spi_mask(W2C_MSI_INTID + n);
++		}
++	}
++	if (cap != 0 && conf != 0) {
++		wr(conf + cap, rd(conf + cap) & ~(1u << 16));
++	}
++	w2c.msi_on = false;
++}
++
++/* Mask, then let the GIC's INTIDs go again (apollo's w2c_msi_stop: a failed W2c gives the SPIs back) */
++static void
++w2c_msi_stop(void)
++{
++	w2c_msi_mask();
++	if (w2c.msi_attached) {
++		w2c.msi_attached = false;
++		for (unsigned n = 0; n < W2C_MSI_VECTORS; n++) {
++			gic_v3_spi_detach(W2C_MSI_INTID + n);
++		}
++	}
+ }
+ 
+ /*
+- * The chip's MSI: the PCIe side only.  Ported from apollo's w2c_msi_setup(): the PCI capability (address = the doorbell page mapped
+- * in the chip's SMMU context, data = INTID 800, up to 3 vectors, enable), INTx off.  This kernel has no gic_v3_spi_attach(): nobody
+- * receives the interrupt; W2c polls, so w2c_wait() still sleeps 10 ms.
++ * The chip's MSI, GIC side included (apollo's w2c_msi_setup): the PCI capability (address = the doorbell page mapped in the chip's
++ * SMMU context, data = INTID 800, up to 3 vectors, enable), INTx off; first the three SPIs 800..802 attached at the GIC as edge
++ * interrupts (GICv3, patch 0174).  If an INTID is not available, or the doorbell cannot be mapped, the capability is left disabled
++ * (or was never written) and W2c polls; a failed W2b/W2c then calls w2c_msi_stop() and quiesces the chip.
+  */
+ static bool
+ w2c_msi_setup(void)
+@@ -1843,9 +1965,22 @@
+ 		say("sweet wifi: W2c: the chip's MSI address is 32 bits, the doorbell's address %#llx is not: polling only\n", address);
+ 		return false;
+ 	}
+-	say("sweet wifi: W2c: the MSI doorbell page %#llx is mapped at %#llx (device memory); the chip gets address %#llx, data %u (INTID of vector 0), "
+-	    "%u vectors; no GIC handler (polling only)\n", W2C_MSI_DOORBELL, iova, address, W2C_MSI_INTID, vectors);
+-	sweet_wifi_hold("the chip's MSI capability and PCI command register are written");
++	say("sweet wifi: W2c: the MSI doorbell (%#llx) is mapped at %#llx (device memory); the chip gets address %#llx, data %u (INTID of vector 0), %u vectors\n",
++	    W2C_MSI_DOORBELL + W2C_MSI_SETSPI, iova, address, W2C_MSI_INTID, vectors);
++	sweet_wifi_hold("the GIC distributor takes INTIDs 800 to 802 (edge), then the chip's MSI capability and PCI command register are written");
++	for (unsigned n = 0; n < W2C_MSI_VECTORS; n++) {
++		kern_return_t kr = gic_v3_spi_attach(W2C_MSI_INTID + n, true, w2c_msi_arrived, NULL);
++
++		if (kr != KERN_SUCCESS) {
++			say("sweet wifi: W2c: INTID %u is not available (%d): polling only\n", W2C_MSI_INTID + n, kr);
++			for (unsigned m = 0; m < n; m++) {
++				gic_v3_spi_detach(W2C_MSI_INTID + m);
++			}
++			return false;
++		}
++	}
++	w2c.msi_attached = true;
++	w2c.msi_address = address;
+ 	data_at = cap + (wide ? 0xc : 0x8);
+ 	wr(conf + cap + 4, (uint32_t)address);
+ 	if (wide) {
+@@ -1853,15 +1988,16 @@
+ 	}
+ 	wr(conf + data_at, W2C_MSI_INTID);
+ 	if (control & 0x100) {
+-		wr(conf + data_at + 4, 0);      /* per-vector mask bits: all vectors open */
++		wr(conf + data_at + 4, 0);      /* the mask bits (per-vector masking): all vectors open */
+ 	}
+ 	command = rd(conf + 0x04);
+-	wr(conf + 0x04, (command & 0xffff) | 1u << 10);         /* INTx disable */
++	wr(conf + 0x04, (command & 0xffff) | 1u << 10);         /* INTx disable (the status half is write-1-to-clear: left out) */
+ 	control = (control & ~(7u << 4)) | mmc << 4 | 1;        /* MME and enable */
+ 	w2c.msi_cap = cap;
+ 	wr(conf + cap, (word & 0xffff) | control << 16);
+-	say("sweet wifi: W2c: MSI enabled (PCIe): control %#x, address %#x %#x, data %#x, command %#x\n", rd(conf + cap) >> 16, rd(conf + cap + 4),
+-	    wide ? rd(conf + cap + 8) : 0, rd(conf + data_at) & 0xffff, rd(conf + 0x04) & 0xffff);
++	w2c.msi_on = true;
++	say("sweet wifi: W2c: MSI enabled (PCIe + GIC INTID 800..802): control %#x, address %#x %#x, data %#x, command %#x\n", rd(conf + cap) >> 16,
++	    rd(conf + cap + 4), wide ? rd(conf + cap + 8) : 0, rd(conf + data_at) & 0xffff, rd(conf + 0x04) & 0xffff);
+ 	return true;
+ }
+ 
+@@ -1895,14 +2031,50 @@
+ 	}
+ }
+ 
++/* MHI M0 reached: the event rings, the pending command and the IPCR channel doorbells are rung (apollo's w2c_pm_m0) */
++static void
++w2c_pm_m0(void)
++{
++	struct w2c_context *chan = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CHAN);
++	struct w2c_context *cmd = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CMD);
++
++	w2c_m2 = false;
++	apollo_wifi_wake(1);
++	if (rd(bhi_base + BHI_EXECENV) == MHI_EE_AMSS) {
++		for (unsigned ring = 0; ring < W2C_EVENT_RINGS; ring++) {
++			mhi_write64(w2c.erdb + 8 * ring, w2c.wp[ring]);
++		}
++		if (ipcr_cmd_pending()) {
++			mhi_write64(MHI_CRDB_LOWER, cmd->wp);
++		}
++	}
++	for (unsigned n = IPCR_UL; n <= IPCR_DL; n++) {
++		if (ipcr_up() && chan[n].rp != chan[n].wp) {
++			ipcr_channel_db(n, chan[n].wp);
++		}
++	}
++	apollo_wifi_wake(0);
++}
++
+ static void
+ w2c_pm_m1(void)
+ {
++	if (mhi_wake_is_held()) {
++		/* the device wake is held (IPCR, W3): the M2 request is not made, the wake doorbell is rung again instead */
++		mhi_wake_reassert();
++		say("sweet wifi: W2c: M1: the device wake is held by IPCR; its doorbell is rung again\n");
++		return;
++	}
+ 	wr(bar + MHI_CTRL, (rd(bar + MHI_CTRL) & ~(0xffu << MHICTRL_STATE_SHIFT)) | MHI_STATE_M2 << MHICTRL_STATE_SHIFT);
+ 	w2c_m2 = true;
+ 	say("sweet wifi: W2c: M1: MHI state M2 requested\n");
+ }
+ 
++/*
++ * Both event rings: each element is handed to IPCR first (its transfer/command events), then logged; the context's write
++ * pointer and the ring doorbell follow.  STATE_CHANGE M0 rings the doorbells again (w2c_pm_m0); M1 enters the wake or M2 path.
++ * The event rings are walked under sweet_wifi_ev_lock, which IPCR also holds while it changes its receive ring.
++ */
+ static void
+ w2c_events(void)
+ {
+@@ -1910,10 +2082,12 @@
+ 	static const uint32_t offset[W2C_EVENT_RINGS] = { W2C_OFF_ER0, W2C_OFF_ER1 };
+ 	static const uint32_t elements[W2C_EVENT_RINGS] = { W2C_ER0_ELEMENTS, W2C_ER1_ELEMENTS };
+ 
+-	if (w2c.ctrl == 0 || !w2c.rings || w2c.dead) {
++	lck_mtx_lock(&sweet_wifi_ev_lock);
++	if (w2c.ctrl == 0 || !w2c.rings || wifi_dead) {
++		lck_mtx_unlock(&sweet_wifi_ev_lock);
+ 		return;
+ 	}
+-	for (unsigned ring = 0; ring < W2C_EVENT_RINGS && !w2c.dead; ring++) {
++	for (unsigned ring = 0; ring < W2C_EVENT_RINGS && !wifi_dead; ring++) {
+ 		uint64_t base = w2c.ctrl_iova + offset[ring], length = (uint64_t)elements[ring] * W2C_ELEMENT, rp;
+ 		unsigned count = 0;
+ 		volatile uint64_t *context_rp = &contexts[ring].rp, *context_wp = &contexts[ring].wp;
+@@ -1930,7 +2104,9 @@
+ 				break;
+ 			}
+ 			tre = (volatile uint32_t *)(w2c.ctrl + offset[ring] + (w2c.rp[ring] - base));
+-			w2c_event_log(ring, (w2c.rp[ring] - base) / W2C_ELEMENT, tre);
++			if (!ipcr_event(ring, (w2c.rp[ring] - base) / W2C_ELEMENT, tre)) {
++				w2c_event_log(ring, (w2c.rp[ring] - base) / W2C_ELEMENT, tre);
++			}
+ 			w2c.wp[ring] += W2C_ELEMENT;
+ 			if (w2c.wp[ring] >= base + length) {
+ 				w2c.wp[ring] = base;
+@@ -1940,16 +2116,14 @@
+ 				uint32_t state = tre[2] >> 24;
+ 
+ 				if (state == MHI_STATE_M0) {
+-					w2c_m2 = false;
++					w2c_pm_m0();
+ 				} else if (state == MHI_STATE_M1) {
+ 					w2c_pm_m1();
+ 				} else if (state == MHI_STATE_SYS_ERR) {
+-					w2c.dead = true;
+-					say("sweet wifi: W2c: STATE_CHANGE event: SYS_ERR\n");
++					wifi_mark_dead("STATE_CHANGE event: SYS_ERR");
+ 				}
+ 			} else if (ring == 0 && (tre[3] >> 16 & 0xff) == W2C_PKT_EE && (tre[2] >> 24) == MHI_EE_RDDM) {
+-				w2c.dead = true;
+-				say("sweet wifi: W2c: EE event: RDDM\n");
++				wifi_mark_dead("EE event: RDDM");
+ 			}
+ 			w2c.rp[ring] += W2C_ELEMENT;
+ 			if (w2c.rp[ring] >= base + length) {
+@@ -1958,10 +2132,11 @@
+ 			rp = *context_rp;
+ 			count++;
+ 		}
+-		if (!w2c.dead) {
++		if (!wifi_dead) {
+ 			mhi_write64(w2c.erdb + 8 * ring, w2c.wp[ring]);
+ 		}
+ 	}
++	lck_mtx_unlock(&sweet_wifi_ev_lock);
+ }
+ 
+ static void
+@@ -1976,6 +2151,15 @@
+ 		w2c.ee = ee;
+ 		w2c.mhi = mhi;
+ 	}
++	/* how many MSI interrupts have come in so far, per vector (told when the count changes) */
++	for (unsigned n = 0; n < W2C_MSI_VECTORS; n++) {
++		uint32_t hits = __atomic_load_n(&w2c_hits[n], __ATOMIC_RELAXED);
++
++		if (hits != w2c.seen[n]) {
++			say("sweet wifi: W2c: %s +%llu ms: MSI vector %u has come in %u times\n", phase, (now_us() - began) / 1000, n, hits);
++			w2c.seen[n] = hits;
++		}
++	}
+ 	wsmmu_faults(&w2c.told);
+ 	w2c_events();
+ }
+@@ -2223,6 +2407,675 @@
+ 	return true;
+ }
+ 
++/* ---- W3: IPCR (MHI channels 20 and 21), the register/DMA/MSI glue, and the QRTR/lx start --------------------------- */
++
++/*
++ * Ported from HakiOS-apollo (Mi 10T, same SM8250 kona) hakios.apollo_pcie.c, the IPCR section (lines 2835-3514) and the glue at
++ * 3443-3513.  Names follow our file (sweet_wifi_* locks, "sweet wifi:" logs); the RDDM collection (wifi_rddm_collect /
++ * w2c_rddm_prepare, only forward-declared in 0172) is not part of this port: on a crash the event thread only records it.
++ * The two channels are the ones w2c_prepare() already describes (20: host -> chip, 21: chip -> host); ipcr_start() rewrites
++ * their contexts with the ring addresses and starts them with MHI_CMD_START_CHAN.
++ */
++#define IPCR_ELEMENTS           64              /* .num_elements of both channels */
++#define IPCR_OFF_UL_RING        0x0000
++#define IPCR_OFF_DL_RING        0x1000
++#define IPCR_OFF_TX             0x2000
++#define IPCR_TX_SIZE            0x4000
++#define IPCR_OFF_RX             0x6000
++#define IPCR_RX_SIZE            0x4000          /* (the TRE's length field is 16 bits) */
++#define IPCR_RX_BUFFERS         32              /* half the ring: a TRE ring of 64 holds 63 at most */
++#define IPCR_PAGES              (IPCR_OFF_RX / 4096 + IPCR_RX_BUFFERS * IPCR_RX_SIZE / 4096)
++#define IPCR_CMD_TIMEOUT_MS     20000           /* ath11k_mhi_register(): mhi_ctrl->timeout_ms = 20 * 1000 */
++#define IPCR_TX_TIMEOUT_MS      3000
++#define IPCR_LOG_MOST           40              /* packets told in the log */
++
++static struct {
++	vm_offset_t mem;                /* never freed (the chip may use it until PERST# is down) */
++	uint64_t iova;
++	volatile bool up, stop, failed;
++	volatile bool event_alive, deliver_alive;
++	uint32_t ul_wp, dl_wp;          /* the host's write element index of each ring (mhi_ring wp) */
++	volatile uint32_t ul_rp;        /* the UL element after the last one the chip has completed (its transfer events) */
++	volatile bool ul_failed;        /* a send timed out: its TRE may still point at the bounce buffer, so no more sends */
++	uint8_t dl_slot[IPCR_ELEMENTS]; /* the receive buffer each DL element carries */
++	struct {
++		uint8_t buffer;
++		uint16_t length;
++	} queue[IPCR_RX_BUFFERS];       /* the events waiting for the delivery thread (sweet_wifi_ev_lock) */
++	unsigned queue_head, queue_count;
++	uint32_t cmd_wp;                /* the command ring's write element index */
++	volatile uint64_t cmd_ptr;      /* the command element the host waits for the completion of */
++	volatile bool cmd_done;
++	volatile uint32_t cmd_code;
++	volatile uint64_t tx_ptr;       /* the UL element the sender waits for */
++	volatile bool tx_done;
++	volatile uint32_t tx_code;
++	void (*receive)(const void *data, unsigned long length, void *context);
++	void *context;
++	uint32_t sent, received, dropped, told;
++	uint32_t wake_refs;             /* mhi_cntrl->dev_wake */
++	bool wake_set;                  /* mhi_cntrl->wake_set */
++	bool wake_perm;                 /* the permanent assertion of mhi_wake_hold() is on (one of wake_refs) */
++	vm_offset_t rings;              /* the two transfer rings (2 pages, one physical piece), the UNCACHED alias (ctrl_alloc) */
++	uint64_t rings_iova;
++} ipcr;
++static uint32_t ipcr_rx_wait;           /* the event the delivery thread sleeps on (its address) */
++
++static void wake_toggle(void);
++
++/* CHDBOFF in BAR0 with room for all 128 doorbells of 8 bytes (the wake doorbell 127, at +0x3f8, is the last) */
++static bool
++chdb_ok(void)
++{
++	return w2c.chdb != 0 && w2c.chdb != ~0u && (uint64_t)w2c.chdb + 8 * 128 <= bar_mapped;
++}
++
++/* mhi_write_db() of channel (or doorbell number) n: the high half first, then the low half. Not to a crashed chip; in M2 the wake first */
++static void
++ipcr_channel_db(unsigned n, uint64_t value)
++{
++	if (wifi_dead || !wifi_link_alive) {
++		return;
++	}
++	if (n != MHI_DEV_WAKE_DB && w2c_m2) {
++		wake_toggle();
++	}
++	mhi_write64(w2c.chdb + 8 * n, value);
++}
++
++/*
++ * apollo_wifi_wake(): mhi_assert_dev_wake(force) / mhi_deassert_dev_wake() -- the count, and the wake doorbell (M0 is a state the
++ * doorbell is valid in).  With the permanent assertion (mhi_wake_hold) only the count moves: the doorbell stays up.  A crashed
++ * chip: nothing.
++ */
++void
++apollo_wifi_wake(int on)
++{
++	bool valid = wifi_amss && chdb_ok();
++
++	if (wifi_dead) {
++		return;
++	}
++	lck_spin_lock(&sweet_wifi_wake_lock);
++	if (on) {
++		ipcr.wake_refs++;
++		if (valid && !ipcr.wake_perm && !ipcr.wake_set) {       /* MHI_WAKE_DB_FORCE_SET_VALID(M0) && !wake_set */
++			ipcr_channel_db(MHI_DEV_WAKE_DB, 1);
++			ipcr.wake_set = true;
++		}
++	} else if (ipcr.wake_refs != 0 && --ipcr.wake_refs == 0 && valid && ipcr.wake_set) {  /* MHI_WAKE_DB_CLEAR_VALID(M0) */
++		ipcr_channel_db(MHI_DEV_WAKE_DB, 0);
++		ipcr.wake_set = false;
++	}
++	lck_spin_unlock(&sweet_wifi_wake_lock);
++}
++
++/*
++ * The device kept in M0: mhi_assert_dev_wake(mhi_cntrl, true) (pm.c, the force case: dev_wake++, wake doorbell 127 = 1 when the PM
++ * state allows and wake_set is clear), once, right after AMSS and before IPCR; it stays up (its count included) until power down.
++ * Then MHISTATUS is polled for state M0, 2 s at most.  wifi_amss is not set yet here, so the doorbell is rung directly (M0 is
++ * established).
++ */
++static void
++mhi_wake_hold(void)
++{
++	uint64_t began = now_us();
++	uint32_t mhi = ~0u;
++
++	if (wifi_dead || !chdb_ok()) {
++		return;
++	}
++	lck_spin_lock(&sweet_wifi_wake_lock);
++	if (!ipcr.wake_perm) {
++		ipcr.wake_refs++;
++		ipcr.wake_perm = true;
++		if (!ipcr.wake_set) {
++			ipcr_channel_db(MHI_DEV_WAKE_DB, 1);
++			ipcr.wake_set = true;
++		}
++	}
++	lck_spin_unlock(&sweet_wifi_wake_lock);
++	for (; now_us() - began < 2000000ull; sleep_ms(1)) {
++		mhi = rd(bar + MHI_STATUS);
++		if (mhi != ~0u && (mhi >> MHISTATUS_STATE_SHIFT & 0xff) == MHI_STATE_M0) {
++			break;
++		}
++	}
++	say("sweet wifi: W2c: device wake asserted for good (wake doorbell %u = 1): MHISTATUS %#x, state %u (%s) after %llu ms\n", MHI_DEV_WAKE_DB, mhi,
++	    mhi >> MHISTATUS_STATE_SHIFT & 0xff, (mhi != ~0u && (mhi >> MHISTATUS_STATE_SHIFT & 0xff) == MHI_STATE_M0) ? "M0" : "NOT M0", (now_us() - began) / 1000);
++}
++
++static bool
++mhi_wake_is_held(void)
++{
++	return ipcr.wake_perm || ipcr.wake_refs != 0;
++}
++
++/* mhi_pm_m1_transition()'s wake_get(force): the wake doorbell once more, the count unchanged */
++static void
++mhi_wake_reassert(void)
++{
++	lck_spin_lock(&sweet_wifi_wake_lock);
++	ipcr_channel_db(MHI_DEV_WAKE_DB, 1);
++	ipcr.wake_set = true;
++	lck_spin_unlock(&sweet_wifi_wake_lock);
++}
++
++/* main.c mhi_toggle_dev_wake (the wake_toggle of M2, before a doorbell): the wake doorbell is up afterwards, the count as before */
++static void
++wake_toggle(void)
++{
++	lck_spin_lock(&sweet_wifi_wake_lock);
++	if (!ipcr.wake_set) {
++		ipcr_channel_db(MHI_DEV_WAKE_DB, 1);
++		ipcr.wake_set = true;
++	}
++	lck_spin_unlock(&sweet_wifi_wake_lock);
++}
++
++static bool
++ipcr_cmd_pending(void)
++{
++	return ipcr.cmd_ptr != 0;
++}
++
++static bool
++ipcr_up(void)
++{
++	return ipcr.up;
++}
++
++/* a transfer ring element: ptr in words 0 and 1, dword[0] = length, dword[1] = type 2 (transfer) and IEOT (MHI_TRE_DATA_DWORD1(0, 1, 0, 0)) */
++static void
++ipcr_tre(vm_offset_t element, uint64_t buffer, uint32_t length)
++{
++	volatile uint32_t *tre = (volatile uint32_t *)element;
++
++	tre[0] = (uint32_t)buffer;
++	tre[1] = (uint32_t)(buffer >> 32);
++	tre[2] = length & 0xffff;                       /* MHI_TRE_DATA_DWORD0 */
++	tre[3] = W2C_TRE_TYPE_TRANSFER << 16 | 1u << 9; /* MHI_TRE_DATA_DWORD1: IEOT (BIT 9) */
++	/* (the rings are the uncached alias: no cache maintenance; mhi_write64() orders the stores before the doorbell) */
++}
++
++/* mhi_gen_tre() for channel 21 (the ring never fills: IPCR_RX_BUFFERS < IPCR_ELEMENTS - 1) and, with ring_db, mhi_ring_chan_db() */
++static void
++ipcr_dl_queue(uint8_t buffer, bool ring_db)
++{
++	struct w2c_context *chan = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CHAN);
++	uint64_t ring = ipcr.rings_iova + IPCR_OFF_DL_RING;
++
++	ipcr_tre(ipcr.rings + IPCR_OFF_DL_RING + (vm_offset_t)ipcr.dl_wp * W2C_ELEMENT, ipcr.iova + IPCR_OFF_RX + (uint64_t)buffer * IPCR_RX_SIZE, IPCR_RX_SIZE);
++	ipcr.dl_slot[ipcr.dl_wp] = buffer;
++	ipcr.dl_wp = (ipcr.dl_wp + 1) % IPCR_ELEMENTS;
++	if (ring_db) {
++		chan[IPCR_DL].wp = ring + (uint64_t)ipcr.dl_wp * W2C_ELEMENT;   /* mhi_ring_chan_db(): *ring->ctxt_wp, then the doorbell */
++		ipcr_channel_db(IPCR_DL, chan[IPCR_DL].wp);
++	}
++}
++
++/*
++ * Called by w2c_events() with sweet_wifi_ev_lock held, on every element of an event ring.  The command completion of ring 0 is
++ * recorded for ipcr_command() (mhi_process_cmd_completion(): the element it points at is the command's), not consumed: false
++ * makes the caller log it too.  The transfer events of ring 1 once the channels run (parse_xfer_event()): true, handled.
++ */
++static bool
++ipcr_event(unsigned ring, uint64_t index, const volatile uint32_t *tre)
++{
++	uint32_t type = tre[3] >> 16 & 0xff, code = tre[2] >> 24, length = tre[2] & 0xffff, chan = tre[3] >> 24;
++	uint64_t ptr = (uint64_t)tre[1] << 32 | tre[0];
++
++	(void)index;
++	if (ring == 0 && type == W2C_PKT_CMD_COMPLETION && ipcr.cmd_ptr != 0 && ptr == ipcr.cmd_ptr) {
++		ipcr.cmd_code = code;
++		ipcr.cmd_done = true;
++		thread_wakeup((event_t)&ipcr.cmd_done);
++		return false;
++	}
++	if (ring != 1 || type != W2C_PKT_TX_EVENT || !ipcr.up) {
++		return false;
++	}
++	if (code != W2C_EV_CC_EOT && code != W2C_EV_CC_EOB && code != W2C_EV_CC_OVERFLOW) {     /* OOB and DB_MODE: burst mode is off */
++		say("sweet wifi: IPCR: channel %u transfer event code %u (ptr %#llx, length %u)\n", chan, code, ptr, length);
++		return true;
++	}
++	if (chan == IPCR_UL) {
++		uint64_t ring_base = ipcr.rings_iova + IPCR_OFF_UL_RING;
++
++		if (ptr >= ring_base && ptr < ring_base + IPCR_ELEMENTS * W2C_ELEMENT && (ptr - ring_base) % W2C_ELEMENT == 0) {
++			ipcr.ul_rp = (uint32_t)((ptr - ring_base) / W2C_ELEMENT + 1) % IPCR_ELEMENTS;  /* (the chip's rp: the ring-full check of send) */
++		}
++		if (ptr == ipcr.tx_ptr) {                       /* (a late event of a send that timed out is not the one waited for) */
++			ipcr.tx_code = code;
++			ipcr.tx_done = true;
++			thread_wakeup((event_t)&ipcr.tx_done);
++		}
++	} else if (chan == IPCR_DL) {
++		uint64_t ring_base = ipcr.rings_iova + IPCR_OFF_DL_RING;
++		unsigned slot;
++		uint8_t buffer;
++
++		if (ptr < ring_base || ptr >= ring_base + IPCR_ELEMENTS * W2C_ELEMENT || (ptr - ring_base) % W2C_ELEMENT) {
++			say("sweet wifi: IPCR: DL event points outside the ring (%#llx)\n", ptr);
++			return true;
++		}
++		slot = (unsigned)((ptr - ring_base) / W2C_ELEMENT);
++		buffer = ipcr.dl_slot[slot];
++		if (code == W2C_EV_CC_OVERFLOW || length > IPCR_RX_SIZE || ipcr.queue_count >= IPCR_RX_BUFFERS) {
++			ipcr.dropped++;                         /* a packet bigger than the buffer, as parse_xfer_event(): -EOVERFLOW; not delivered */
++			say("sweet wifi: IPCR: a packet of %u bytes dropped (code %u)\n", length, code);
++			ipcr_dl_queue(buffer, true);
++			return true;
++		}
++		slot = (ipcr.queue_head + ipcr.queue_count++) % IPCR_RX_BUFFERS;
++		ipcr.queue[slot].buffer = buffer;
++		ipcr.queue[slot].length = (uint16_t)length;
++		thread_wakeup((event_t)&ipcr_rx_wait);
++	}
++	return true;
++}
++
++/* Sleep on an event until the flag is set (the wakeup may come before the sleep: 1 ms steps) or ms have passed */
++static bool
++ipcr_wait(volatile bool *flag, uint32_t ms)
++{
++	for (uint64_t began = now_us(); !*flag; ) {
++		if (now_us() - began > (uint64_t)ms * 1000) {
++			return false;
++		}
++		assert_wait_timeout((event_t)flag, THREAD_UNINT, 1, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	return true;
++}
++
++/* The event ring thread: both event rings, on the MSI interrupts (vectors 1 and 2 wake w2c_wait()) and every 10 ms */
++static void
++ipcr_event_thread(void *parameter, wait_result_t result)
++{
++	bool fault_told = false, error_told = false;
++
++	(void)parameter;
++	(void)result;
++	while (!ipcr.stop) {
++		w2c_events();                   /* (returns at once once the firmware has crashed) */
++		/* the radio driver at work: a refused access of the chip's, or the firmware down (SYS_ERR), is told once */
++		wsmmu_faults(&fault_told);
++		if (!error_told && !ipcr.stop && wifi_link_alive && (wifi_dead || (rd(bar + MHI_STATUS) >> 8 & 0xff) == 0xff)) {
++			error_told = true;
++			wifi_mark_dead("the firmware went to SYS_ERR while the driver ran");
++			/* (no RDDM collection in this port: wifi_rddm_collect/w2c_rddm_prepare are only forward-declared in 0172) */
++		}
++		w2c_wait();
++	}
++	ipcr.event_alive = false;
++	thread_terminate(current_thread());
++}
++
++/* The receive function's thread: one packet at a time, then its buffer back on the ring */
++static void
++ipcr_deliver_thread(void *parameter, wait_result_t result)
++{
++	(void)parameter;
++	(void)result;
++	while (!ipcr.stop) {
++		uint8_t buffer = 0;
++		unsigned length = 0;
++		bool have = false;
++		void (*receive)(const void *, unsigned long, void *);
++
++		lck_mtx_lock(&sweet_wifi_ev_lock);
++		if (ipcr.queue_count != 0) {
++			buffer = ipcr.queue[ipcr.queue_head].buffer;
++			length = ipcr.queue[ipcr.queue_head].length;
++			ipcr.queue_head = (ipcr.queue_head + 1) % IPCR_RX_BUFFERS;
++			ipcr.queue_count--;
++			have = true;
++		}
++		lck_mtx_unlock(&sweet_wifi_ev_lock);
++		if (!have) {
++			assert_wait_timeout((event_t)&ipcr_rx_wait, THREAD_UNINT, 10, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		receive = ipcr.receive;
++		if (receive != NULL) {
++			vm_offset_t data = ipcr.mem + IPCR_OFF_RX + (vm_offset_t)buffer * IPCR_RX_SIZE;
++
++			cache_flush(data, length);              /* the chip wrote it behind the cache */
++			if (ipcr.told < IPCR_LOG_MOST) {
++				ipcr.told++;
++				say("sweet wifi: IPCR: received %u bytes (packet %u)\n", length, ipcr.received + 1);
++			}
++			ipcr.received++;
++			receive((const void *)data, length, ipcr.context);
++		} else {
++			ipcr.dropped++;
++		}
++		lck_mtx_lock(&sweet_wifi_ev_lock);
++		ipcr_dl_queue(buffer, true);
++		lck_mtx_unlock(&sweet_wifi_ev_lock);
++	}
++	ipcr.deliver_alive = false;
++	thread_terminate(current_thread());
++}
++
++/*
++ * mhi_send_cmd() and mhi_update_channel_state(): the device awake (mhi_device_get_sync), the command's element on the command ring
++ * (ptr 0, dword[0] 0, dword[1] = channel << 24 | command << 16: MHI_TRE_CMD_{START,STOP,RESET}_DWORD1), the ring's wp in the command
++ * context and on the command ring doorbell (CRDB, mhi_ring_cmd_db()), then the CMD_COMPLETION event of ring 0 that points at the
++ * element, code SUCCESS (mhi_process_cmd_completion(), checked as mhi_chan->ccs).
++ */
++static int
++ipcr_command(unsigned chan, unsigned command, const char *what)
++{
++	struct w2c_context *cmd = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CMD);
++	uint64_t ring = w2c.ctrl_iova + W2C_OFF_CMD_RING;
++	vm_offset_t element;
++	volatile uint32_t *tre;
++	int error = 0;
++
++	if (wifi_dead) {
++		return EIO;
++	}
++	lck_mtx_lock(&sweet_wifi_ipcr_cmd_lock);
++	apollo_wifi_wake(1);
++	element = w2c.ctrl + W2C_OFF_CMD_RING + (vm_offset_t)ipcr.cmd_wp * W2C_ELEMENT;
++	tre = (volatile uint32_t *)element;
++	tre[0] = tre[1] = tre[2] = 0;
++	tre[3] = chan << 24 | command << 16;
++	ipcr.cmd_done = false;
++	ipcr.cmd_ptr = ring + (uint64_t)ipcr.cmd_wp * W2C_ELEMENT;
++	ipcr.cmd_wp = (ipcr.cmd_wp + 1) % W2C_CMD_ELEMENTS;
++	cmd->wp = ring + (uint64_t)ipcr.cmd_wp * W2C_ELEMENT;
++	if (!wifi_dead) {
++		mhi_write64(MHI_CRDB_LOWER, cmd->wp);
++	}
++	if (wifi_dead) {
++		error = EIO;
++	} else if (!ipcr_wait(&ipcr.cmd_done, IPCR_CMD_TIMEOUT_MS)) {
++		say("sweet wifi: IPCR: %s of channel %u: no completion event in %u ms (command ring wp %#llx)\n", what, chan, IPCR_CMD_TIMEOUT_MS, cmd->wp);
++		error = ETIMEDOUT;
++	} else if (ipcr.cmd_code != W2C_EV_CC_SUCCESS) {
++		say("sweet wifi: IPCR: %s of channel %u completed with code %u, not SUCCESS\n", what, chan, ipcr.cmd_code);
++		error = EIO;
++	} else {
++		say("sweet wifi: IPCR: %s of channel %u: completion SUCCESS\n", what, chan);
++	}
++	ipcr.cmd_ptr = 0;
++	apollo_wifi_wake(0);
++	lck_mtx_unlock(&sweet_wifi_ipcr_cmd_lock);
++	return error;
++}
++
++/* mhi_init_chan_ctxt(): chstate ENABLED, ring base, length in bytes, rp = wp = base (the brstmode, chtype and erindex are mhi_init_dev_ctxt's, W2c's) */
++static void
++ipcr_chan_context(unsigned chan, uint64_t ring)
++{
++	struct w2c_context *context = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CHAN) + chan;
++
++	context->word0 = (context->word0 & ~0xffu) | 1;         /* CHAN_CTX_CHSTATE: MHI_CH_STATE_ENABLED */
++	context->rbase = context->rp = context->wp = ring;
++	context->rlen = (uint64_t)IPCR_ELEMENTS * W2C_ELEMENT;
++}
++
++/* the IPCR channels started: memory, the two threads, the channel contexts, MHI_CMD_START_CHAN for 20 then 21 (mhi_prepare_for_transfer), the receive buffers */
++static int
++ipcr_start(void)
++{
++	vm_size_t bytes = (vm_size_t)IPCR_PAGES * 4096;
++	int error;
++
++	if (ipcr.up) {
++		return 0;
++	}
++	if (ipcr.failed) {
++		return EIO;
++	}
++	if (!wifi_amss || !chdb_ok()) {
++		say("sweet wifi: IPCR: the chip is not in mission mode, or its channel doorbells are not known (%#x)\n", w2c.chdb);
++		return ENXIO;
++	}
++	ipcr.failed = true;                     /* until it all works */
++	if (kmem_alloc(kernel_map, &ipcr.mem, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		ipcr.mem = 0;
++		say("sweet wifi: IPCR: no memory (%u KB)\n", (unsigned)(bytes / 1024));
++		return ENOMEM;
++	}
++	cache_flush(ipcr.mem, bytes);           /* the zeroes written back before the chip writes (no dirty line later overwrites its data) */
++	/* the buffers (from +IPCR_OFF_TX on; ipcr.iova is the address the first page would have: the offsets stay) and, apart, the two rings as the uncached alias */
++	if (!wsmmu_map(ipcr.mem + IPCR_OFF_TX, (uint32_t)(bytes - IPCR_OFF_TX), &ipcr.iova)) {
++		return ENOMEM;
++	}
++	ipcr.iova -= IPCR_OFF_TX;
++	if (ipcr.rings == 0) {
++		uint64_t physical = 0;
++
++		ipcr.rings = ctrl_alloc(2 * 4096, &physical);
++		if (ipcr.rings == 0 || !wsmmu_map_as(0, physical, 2 * 4096, WIFI_PTE, &ipcr.rings_iova)) {
++			ipcr.rings = 0;
++			say("sweet wifi: IPCR: no memory for the rings (8 KB in one piece)\n");
++			return ENOMEM;
++		}
++	}
++	ipcr.ul_wp = ipcr.dl_wp = ipcr.cmd_wp = ipcr.ul_rp = 0;
++	ipcr.ul_failed = false;
++	ipcr.queue_head = ipcr.queue_count = 0;
++	ipcr.stop = false;
++	ipcr.event_alive = ipcr.deliver_alive = true;
++	say("sweet wifi: IPCR: %u KB at %#llx: UL ring +%#x, DL ring +%#x (%u elements each), bounce buffer +%#x (%u KB), %u receive buffers of %u KB +%#x; "
++	    "channel doorbells at +%#x, command ring doorbell +%#x\n", (unsigned)(bytes / 1024), ipcr.rings_iova, IPCR_OFF_UL_RING, IPCR_OFF_DL_RING,
++	    IPCR_ELEMENTS, IPCR_OFF_TX, IPCR_TX_SIZE / 1024, IPCR_RX_BUFFERS, IPCR_RX_SIZE / 1024, IPCR_OFF_RX, w2c.chdb, MHI_CRDB_LOWER);
++	{
++		thread_t thread;
++
++		if (kernel_thread_start(ipcr_event_thread, NULL, &thread) != KERN_SUCCESS) {
++			ipcr.event_alive = false;
++			ipcr.stop = true;
++			return ENOMEM;
++		}
++		thread_set_thread_name(thread, "wifi ipcr event");
++		thread_deallocate(thread);
++		if (kernel_thread_start(ipcr_deliver_thread, NULL, &thread) != KERN_SUCCESS) {
++			ipcr.deliver_alive = false;
++			ipcr.stop = true;
++			return ENOMEM;
++		}
++		thread_set_thread_name(thread, "wifi ipcr deliver");
++		thread_deallocate(thread);
++	}
++	/* mhi_prepare_channel(): mhi_init_chan_ctxt(), then the START command, UL (dir 0) first */
++	ipcr_chan_context(IPCR_UL, ipcr.rings_iova + IPCR_OFF_UL_RING);
++	ipcr_chan_context(IPCR_DL, ipcr.rings_iova + IPCR_OFF_DL_RING);
++	sweet_wifi_hold("the first MHI command on the command ring: START_CHAN of IPCR channel 20, then 21 (the chip reads the channel contexts)");
++	error = ipcr_command(IPCR_UL, W2C_CMD_START_CHAN, "START_CHAN");
++	if (error == 0) {
++		error = ipcr_command(IPCR_DL, W2C_CMD_START_CHAN, "START_CHAN");
++	}
++	if (error != 0) {
++		ipcr.stop = true;
++		return error;
++	}
++	/* the receive buffers, then channel 21's doorbell once (the autoqueue of mhi_prepare_for_transfer_autoqueue(): mhi_gen_tre() each, one mhi_ring_chan_db()) */
++	lck_mtx_lock(&sweet_wifi_ev_lock);
++	ipcr.up = true;                         /* (the events of channel 21 count from here) */
++	for (unsigned n = 0; n < IPCR_RX_BUFFERS; n++) {
++		ipcr_dl_queue((uint8_t)n, n == IPCR_RX_BUFFERS - 1);
++	}
++	lck_mtx_unlock(&sweet_wifi_ev_lock);
++	ipcr.failed = false;
++	say("sweet wifi: IPCR DONE: channels 20 and 21 run, %u receive buffers of %u bytes queued\n", IPCR_RX_BUFFERS, IPCR_RX_SIZE);
++	return 0;
++}
++
++void
++apollo_ipcr_set_receive(void (*receive)(const void *data, unsigned long length, void *context), void *context)
++{
++	ipcr.context = context;
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	ipcr.receive = receive;
++}
++
++/* mhi_queue_buf() on channel 20: the bounce buffer as one TRE (IEOT), the ring's wp in the channel context and on the doorbell; then the TX event of ring 1 */
++int
++apollo_ipcr_send(const void *data, unsigned long length)
++{
++	struct w2c_context *chan = (struct w2c_context *)(w2c.ctrl + W2C_OFF_CHAN);
++	uint64_t ring = ipcr.rings_iova + IPCR_OFF_UL_RING, element;
++	int error = 0;
++
++	if (wifi_dead) {
++		return EIO;
++	}
++	if (!ipcr.up || ipcr.stop) {
++		return ENOTCONN;
++	}
++	if (length == 0 || length > IPCR_TX_SIZE || length > 0xffff) {
++		return EMSGSIZE;
++	}
++	lck_mtx_lock(&sweet_wifi_ipcr_tx_lock);
++	/* (again under the lock: power down clears ipcr.up holding it, so no send begins on a channel being reset) */
++	if (!ipcr.up || ipcr.stop || wifi_dead) {
++		lck_mtx_unlock(&sweet_wifi_ipcr_tx_lock);
++		return ENOTCONN;
++	}
++	if (ipcr.ul_failed) {
++		lck_mtx_unlock(&sweet_wifi_ipcr_tx_lock);
++		return EIO;
++	}
++	if ((ipcr.ul_wp + 1) % IPCR_ELEMENTS == ipcr.ul_rp) {   /* mhi_is_ring_full() */
++		lck_mtx_unlock(&sweet_wifi_ipcr_tx_lock);
++		say("sweet wifi: IPCR: the UL ring is full (wp %u, the chip's rp %u): a send of %lu bytes refused\n", ipcr.ul_wp, ipcr.ul_rp, length);
++		return ENOBUFS;
++	}
++	memcpy((void *)(ipcr.mem + IPCR_OFF_TX), data, length);
++	cache_flush(ipcr.mem + IPCR_OFF_TX, length);
++	element = ring + (uint64_t)ipcr.ul_wp * W2C_ELEMENT;
++	ipcr_tre(ipcr.rings + IPCR_OFF_UL_RING + (vm_offset_t)ipcr.ul_wp * W2C_ELEMENT, ipcr.iova + IPCR_OFF_TX, (uint32_t)length);
++	ipcr.tx_done = false;
++	ipcr.tx_ptr = element;
++	ipcr.ul_wp = (ipcr.ul_wp + 1) % IPCR_ELEMENTS;
++	chan[IPCR_UL].wp = ring + (uint64_t)ipcr.ul_wp * W2C_ELEMENT;   /* mhi_ring_chan_db() */
++	ipcr_channel_db(IPCR_UL, chan[IPCR_UL].wp);
++	if (!ipcr_wait(&ipcr.tx_done, IPCR_TX_TIMEOUT_MS)) {
++		/*
++		 * The chip may still read that TRE, and it points at the one bounce buffer that the next send would overwrite:
++		 * the UL channel is given up (Linux's QRTR would see the same channel stuck).
++		 */
++		ipcr.ul_failed = true;
++		say("sweet wifi: IPCR: a send of %lu bytes was not completed in %u ms: THE UL CHANNEL IS GIVEN UP, no more sends\n", length,
++		    IPCR_TX_TIMEOUT_MS);
++		error = ETIMEDOUT;
++	} else if (ipcr.tx_code != W2C_EV_CC_EOT && ipcr.tx_code != W2C_EV_CC_EOB) {
++		say("sweet wifi: IPCR: a send of %lu bytes completed with code %u\n", length, ipcr.tx_code);
++		error = EIO;
++	} else {
++		ipcr.sent++;
++	}
++	ipcr.tx_ptr = 0;
++	lck_mtx_unlock(&sweet_wifi_ipcr_tx_lock);
++	return error;
++}
++
++/* the glue of bsd/sys/hakios.apollo_wifi.h, as apollo_pcie.c defines it (lines 3443-3513) */
++unsigned
++apollo_wifi_intid(unsigned vector)
++{
++	return W2C_MSI_INTID + vector;
++}
++
++int
++apollo_wifi_msi(unsigned long long *address, unsigned *data)
++{
++	if (!w2c.msi_on || w2c.msi_address == 0) {
++		return ENODEV;
++	}
++	*address = w2c.msi_address;
++	*data = W2C_MSI_INTID;
++	return 0;
++}
++
++/*
++ * ath11k_pcic_read32/write32 (pcic.c): offsets below ATH11K_PCI_WINDOW_START are direct, above through the window register
++ * (ath11k_pci_window_read32/write32, pci.c: window selected under register_window_lock, then the access).  A spin lock holds
++ * both steps together; not for interrupt context.  The chip's wake (apollo_wifi_wake) is the caller's business, as in Linux.
++ */
++uint32_t
++apollo_wifi_read32(uint32_t offset)
++{
++	uint32_t value;
++
++	if (!wifi_amss || wifi_dead || !wifi_link_alive) {
++		return ~0u;
++	}
++	lck_spin_lock(&sweet_wifi_chip_lock);
++	value = chip_rd(offset);
++	lck_spin_unlock(&sweet_wifi_chip_lock);
++	return value;
++}
++
++void
++apollo_wifi_write32(uint32_t offset, uint32_t value)
++{
++	if (!wifi_amss || wifi_dead || !wifi_link_alive) {
++		return;
++	}
++	lck_spin_lock(&sweet_wifi_chip_lock);
++	chip_wr(offset, value);
++	lck_spin_unlock(&sweet_wifi_chip_lock);
++}
++
++/*
++ * The buffer's pages entered in the Wi-Fi's SMMU context at the next free addresses (up to the pool of 256 MB: WIFI_L3_TABLES),
++ * as normal non-cacheable memory; the caches written back and invalidated first, so that no line of the buffer is written back
++ * over what the chip writes (the contents the caller has put there stay).  The size is rounded up to whole 4K pages.
++ */
++int
++apollo_wifi_dma_map(void *buffer, unsigned long size, unsigned long long *iova)
++{
++	uint64_t at = 0;
++
++	if (buffer == NULL || iova == NULL || size == 0 || ((vm_offset_t)buffer & 4095) || size > WIFI_POOL_SIZE) {
++		return EINVAL;
++	}
++	if (!wsmmu.on) {
++		return ENODEV;
++	}
++	size = (size + 4095) & ~4095ul;
++	cache_flush((vm_offset_t)buffer, size);
++	if (!wsmmu_map((vm_offset_t)buffer, (uint32_t)size, &at)) {
++		return ENOMEM;
++	}
++	*iova = at;
++	return 0;
++}
++
++/* W3 after W2c, in apollo_wifi_thread's order: IPCR, the QRTR transport, the ath11k object (lx). 0 or the first errno */
++static int
++sweet_wifi_w3(void)
++{
++	int error;
++
++	error = ipcr_start();
++	say("sweet wifi: W3: ipcr_start: %d\n", error);
++	if (error != 0) {
++		return error;
++	}
++	error = apollo_qrtr_init();
++	say("sweet wifi: W3: apollo_qrtr_init: %d\n", error);
++	if (error != 0) {
++		return error;
++	}
++	error = apollo_lx_prepare();
++	say("sweet wifi: W3: apollo_lx_prepare: %d\n", error);
++	if (error != 0) {
++		return error;
++	}
++	error = apollo_lx_start();
++	say("sweet wifi: W3: apollo_lx_start: %d\n", error);
++	return error;
++}
++
+ static bool
+ mission_mode(void)
+ {
+@@ -2271,6 +3124,7 @@
+ 		    execution_environment(w2c.ee), w2c.mhi, rd(bhi_base + BHI_STATUS), rd(bhi_base + BHI_ERRCODE));
+ 		return false;
+ 	}
++	mhi_wake_hold();                        /* wake doorbell 127 stays up from here (IPCR): the chip is not let sleep */
+ 	say("sweet wifi: W2c DONE: the QCA6390 runs its firmware (AMSS), MHI in M0, after %llu ms\n", (now_us() - began) / 1000);
+ 	return true;
+ }
+@@ -2285,9 +3139,17 @@
+ 	}
+ 	PE_parse_boot_argn("sweet_wifi_pause", &sweet_wifi_hold_ms, sizeof(sweet_wifi_hold_ms));
+ 	printf("SWEET WIFI: boot-arg sweet_wifi=%u: probe up to %s\n", stage,
+-	    stage >= 5 ? "W2c (W2b + MHI ready/M0 + BHIe amss.bin)" : stage >= 4 ? "W2b (prep + BHI first stage)" :
+-	    stage >= 3 ? "W2b prep (W1 + W2a + chip preparation)" :
++	    stage >= 6 ? "W3 (W2c + IPCR + QRTR + ath11k)" : stage >= 5 ? "W2c (W2b + MHI ready/M0 + BHIe amss.bin)" :
++	    stage >= 4 ? "W2b (prep + BHI first stage)" : stage >= 3 ? "W2b prep (W1 + W2a + chip preparation)" :
+ 	    stage == 2 ? "W2a (W1 + MHI/BHI registers)" : "W1 (link)");
++	if (stage >= 6) {
++		/*
++		 * W3: the ath11k object's DMA pool and en0 are made before memory is fragmented and before any of the chip's state is
++		 * built: apollo_wifi_init()'s order (apollo_lx_reserve()/apollo_lx_net_early(), in 0173).
++		 */
++		apollo_lx_reserve(64ul << 20);
++		apollo_lx_net_early();
++	}
+ 	if (sweet_wifi_bring_up() != 0) {
+ 		printf("SWEET WIFI: W1 probe failed\n");
+ 		return;
+@@ -2309,12 +3171,25 @@
+ 					if (stage >= 5) {
+ 						if (mission_mode()) {
+ 							printf("SWEET WIFI: W2c DONE: the QCA6390 runs its firmware (AMSS), MHI in M0\n");
++							wifi_amss = true;
++							if (stage >= 6) {
++								/* W3: IPCR channels, QRTR transport, then the ath11k object (apollo_wifi_thread's order) */
++								if (sweet_wifi_w3() == 0) {
++									printf("SWEET WIFI: W3 DONE: IPCR (MHI 20/21), QRTR and the ath11k object are started\n");
++								} else {
++									printf("SWEET WIFI: W3 failed\n");
++								}
++							}
+ 						} else {
+ 							printf("SWEET WIFI: W2c failed\n");
++							w2c_msi_stop();         /* the INTIDs given back */
++							sweet_wifi_quiesce();   /* the chip's link and power off (apollo's failed W2c) */
+ 						}
+ 					}
+ 				} else {
+ 					printf("SWEET WIFI: W2b failed\n");
++					w2c_msi_stop();         /* the INTIDs given back */
++					sweet_wifi_quiesce();   /* the chip's link and power off (apollo's failed W2b) */
+ 				}
+ 			}
+ 		} else {
