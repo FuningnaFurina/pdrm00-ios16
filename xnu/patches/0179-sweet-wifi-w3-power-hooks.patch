@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -3197,3 +3197,32 @@
+ 		}
+ 	}
+ }
++
++/* ---- the driver's power hooks (sys/hakios.apollo_wifi.h) -------------------------------------------------------------
++ *
++ * lx_bus_pci.c's hif ops call these (bus_power_up/bus_power_down). sweet_wifi_init() has brought the chip to mission mode and
++ * started IPCR before apollo_lx_prepare(), so power_up only confirms that; a second bring-up from the driver is not made here
++ * (one owner of W1-W2c, and its state is not rebuilt after a power down).
++ */
++int
++apollo_wifi_power_up(void)
++{
++	if (!wifi_amss || !ipcr_up()) {
++		say("sweet wifi: W3: the driver's power up: the chip is not running AMSS (%d) or IPCR (%d)\n", wifi_amss, ipcr_up());
++		return ENXIO;
++	}
++	return 0;
++}
++
++void
++apollo_wifi_power_down(void)
++{
++	if (!wifi_amss && !wifi_link_alive) {
++		return;
++	}
++	say("sweet wifi: W3: the driver's power down\n");
++	ipcr.stop = true;
++	thread_wakeup((event_t)&w2c_wake);
++	thread_wakeup((event_t)&ipcr_rx_wait);
++	sweet_wifi_quiesce();
++}
