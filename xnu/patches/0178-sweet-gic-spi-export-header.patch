@@ -1,0 +1,11 @@
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -33,6 +33,7 @@
+ # Headers used to compile xnu
+ EXPORT_MD_LIST = \
+ 	hv_hvc.h \
++	gic_v3_irq.h \
+ 	lowglobals.h \
+ 	machine_cpuid.h \
+ 	machine_kpc.h \
