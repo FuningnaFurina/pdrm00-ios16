@@ -97,3 +97,5 @@ index range, not the INTID range.
 6. If no IRQ arrives in step 4: inspect GICD_ISENABLER (`0x100 + 4*(800/32)` -> 0x164, bits 0..2),
    GICD_ICFGR (0xCC8), GICD_IROUTER (0x6000 + 8*800 = 0x7900), and confirm `pcie0_msi` trigger.
 7. Stress: repeated enable/disable of the W2C path (detach/attach) and a driver reload if supported.
+
+Integration (post-freeze): 0173+0174+0175 apply cleanly in order on a fresh x158 copy. 0175 calls `gic_v3_spi_attach(800..802, edge=true, w2c_msi_arrived, NULL)` and relies on attach enabling; its local externs match this header, so no contract change was needed.
