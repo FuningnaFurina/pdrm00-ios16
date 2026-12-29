@@ -1,0 +1,76 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -101,6 +101,59 @@
+ }
+ 
+ 
++/* 0183: the input supply of volume-up (PMIC GPIO6). DT for pdrm00 says
++ * power-source = <1> for both volume keys (gpio6 and gpio7); the bootloader
++ * left gpio6 at DIG_VIN_CTL (0x41) = 0 while gpio7 reads 1. With its input
++ * buffer unpowered gpio6 latches low after a press (see 0169). One SPMI
++ * write puts 0x41 to 1, exactly what pinctrl-spmi-gpio would program from
++ * DT. Authorized by the owner 2026-12-29 21:12 for this register only;
++ * "sweetvinfix=0" skips it. The rest of this file reads the PMIC only. */
++static bool
++keys_write(uint16_t apid, uint16_t addr, uint8_t value)
++{
++	bool ok = false;
++	if (apid == KEYS_NO_APID) {
++		return false;
++	}
++	uint32_t off = 0x80u * apid;
++	uint32_t cmd = ((uint32_t)(addr & 0xffu) << 4);	/* EXT_WRITEL, one byte */
++	sweet_spmi_bus_lock();
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(keys_obs + off + 0x10u) = value;	/* WDATA0 */
++	__asm__ volatile("dsb osh" ::: "memory");
++	*(volatile uint32_t *)(keys_obs + off) = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		keys_last_status = keys_rd(keys_obs, off + 0x08u);
++		if (keys_last_status & 1u) {
++			ok = !(keys_last_status & 0x0eu);
++			break;
++		}
++		delay(1);
++	}
++	sweet_spmi_bus_unlock();
++	return ok;
++}
++
++static void
++keys_fix_vin(const char *tag, uint16_t apid)
++{
++	uint8_t vin = 0, after = 0;
++	if (apid == KEYS_NO_APID) {
++		return;
++	}
++	if (!keys_read(apid, 0x41u, &vin)) {
++		printf("SWEET KEYS: vin %s: 0x41 unreadable\n", tag);
++		return;
++	}
++	if (vin == 1u) {
++		return;
++	}
++	bool ok = keys_write(apid, 0x41u, 1u);
++	(void)keys_read(apid, 0x41u, &after);
++	printf("SWEET KEYS: vin %s: 0x41 was %#x, wrote 1 (ok=%d), now %#x\n", tag, vin, ok, after);
++}
++
+ /* Read-only register audit used to tell a held key from a stuck pin. */
+ static void
+ keys_dump_gpio(const char *tag, uint16_t apid)
+@@ -335,6 +388,13 @@
+ 		printf("SWEET KEYS: gpio2-apid=%u (ppid %#x) gpio2=%#x/%d\n",
+ 		    keys_gpio2_apid, gpio2_ppid, gpio2, g2ok);
+ 	}
++	/* 0183: authorized PMIC write: align the GPIO input supply with DT */
++	int vinfix = 1;
++	(void)PE_parse_boot_argn("sweetvinfix", &vinfix, sizeof(vinfix));
++	if (vinfix) {
++		keys_fix_vin("gpio", keys_gpio_apid);
++		keys_fix_vin("gpio2", keys_gpio2_apid);
++	}
+ 	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+ 	if (keys_gpio_apid != KEYS_NO_APID && !keys_pin_ready(keys_gpio_apid)) {
+ 		printf("SWEET KEYS: gpio not confirmed enabled as input; key %u withheld, PMIC unchanged\n",

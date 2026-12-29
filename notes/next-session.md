@@ -1,4 +1,9 @@
-# 下一次开工（刷新于 2026-12-29 20:36）
+# 下一次开工（刷新于 2026-12-29 21:16）
+
+## 最新（12-29 21:16）：**用户实测 m7c4 音量上键：按一下音量直接冲到最大。日志确认 21:00 key=1 down gpio=0 → 0169 在 5 s 时强制释放（HID e9 up）→ 但 GPIO6 原始读数一直 0（60 s 仍 down；此前一次卡了 106767 polls ≈35.6 min 才恢复）→ iOS 在这 5 秒里把音量拉满。21:12 用户明确授权：允许写这一笔 PMIC（GPIO6 的 0x41 DIG_VIN_CTL 0→1，与 DT power-source=<1> 及 gpio7 对齐）→ 已生成 0183-sweet-keys-vin-fix.patch（2632 B，dryrun/apply/identical 通过）并提交触发 CI**
+- 0183 内容：`bsd/dev/sweet_keys.c` 新增 `keys_write()`（SPMI EXT_WRITEL：opcode 0<<27 | addr<<4；WDATA0=obs+off+0x10；写 command 后轮询 status DONE 且无 0x0e 错误；全程 `sweet_spmi_bus_lock`）、`keys_fix_vin(tag, apid)`（读 0x41，若 !=1 则写 1 并读回，打印 `SWEET KEYS: vin gpio: 0x41 was 0x0, wrote 1 (ok=%d), now %#x`）；`sweet_keys_init` 在 pin_ready 之前对 gpio/gpio2 各调一次（默认开，boot-arg `sweetvinfix=0` 可关）。这是唯一写 PMIC 的代码，且只写 0x41 这一个寄存器（用户 2026-12-29 21:12 明确授权）。
+- 待办：等 CI push 0183 → 下载 kernel artifact → 写 `tools\build-m7c5.ps1`（k60 目录 `research\artifacts\k60`；extra 同 m7c4：`sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a`）→ `tools\round29w15.ps1`（TWRP → boot m7c5 → capture root29w15）→ 真机看 init 日志 `SWEET KEYS: vin gpio: 0x41 was 0x0, wrote 1 (ok=1), now 0x1`、后续 dump `vin=0x1`，按一下音量上键应只走一格、松手后立刻 key=1 down=0（不再卡低、不再触发 0169 的 5 s 强制释放）；再测电源键/音量下键组合。
+- 手机现运行 m7c4（root30 盘），串口续采（pid 19888，至约 00:46）；用户此刻醒着，需要进 TWRP 会先跟他说。
 
 ## 最新（12-29 20:36）：**手机运行 m7c4（k59，0181+0182+0169，WiFi W1–W4+IOKit 桥），root30 盘；round29w14 串口采集进行中（20:15:54 起 1800 s 至 20:45:54，之后 tools\continue-capture.ps1 自动续捕 4 h 写同一 logs\serial-root29w14.txt，后台 job pwsh-b530aeb436a8444a）；截至 20:35 用户尚未试 Wi‑Fi 加入（日志只有 wifid 的 get/sets 循环与 lx 周期 "NOT joined" 行，无 set_join/join）**
 - 20:14 写 tools\round29w14.ps1（= round29w11 改名）→ 20:15:08 fastboot boot m2-m7c4.img OK → capture root29w14（job pwsh-13694be343bf41dd）。日志：W3 DONE、display on、`HakiosWLAN: a user client of type 0 is asked for: there is none`、wifid 轮询 apple80211（get 12/19/1/207、96/97 REFUSED 等）；驱动保持 up，周期打印 `lx: the network is NOT joined, 0 s after it was joined: …`。
