@@ -1,6 +1,19 @@
-# 下一次开工（刷新于 2026-12-29 18:13）
+# 下一次开工（刷新于 2026-12-29 19:59）
 
-## 最新（12-29 18:13）：**0181/0182 CI SUCCESS → m7c4 真机：HakiosWLAN IOKit 桥生效（`HakiosWLAN: a user client of type 0 is asked for: there is none` → IO80211 回落 ioctl 路径），wifid 正常启动并走 apple80211 查询：CARD_CAPABILITIES/POWER/STATE/OP_MODE/CHANNELS_INFO/HW_SUPPORTED_CHANNELS 已答，CURRENT_NETWORK(103)=error 6；VIRTUAL_IF_ROLE(96)/PARENT(97) 等被 REFUSED；等用户回来在设置里试 Wi-Fi**
+## 最新（12-29 19:59）：**root29w13（m7bv=k51，0166 之前）经 TWRP ring 证实：音量上键同样卡低 → 不是 0164/0165/0166 引入；用户明确该问题从按键可用之初就有，为偶发老 bug；卡低时电源键/音量下键 HID 仍在送达，但 iOS 因 vol-up 一直按住把电源键当截图组合 → 表现为"两键失效"**
+- 串口 root29w13 的 CDC-ACM 没抓到（COM13 在但每次打开 0 字节，capture 重试 ~10 次均失败；`logs\capture-root29w13.log`）；用户 19:57 进 TWRP，`tools\pull-ring-watch.ps1 -Name 29w13 -WaitMin 180` 自动从 sda11 尾部拉取：`logs\sweetlog-29w13-watch.bin` 4,198,486 B → `logs\sweetlog-29w13-watch.txt` 365,240 B / 5501 行；boot-args 含 `… sweet_wifi=2`（即 m7bv=k51：0164+0165，无 0166/0169）。
+- 证据（行号为 decoded txt）：
+  - L118-121 init：`pon=0x4/1 gpio=0x1/1`；`gpio init apid=25 … vin=0 pull=0 dout=0x1 en=0x80 rt=0x1`；`gpio2 init apid=26 … vin=0x1 … rt=0x1`（与所有 root 相同）。
+  - L3069 display on。L3867 `SWEET KEYS: key=1 down=1 pon=0x4 gpio=0 gpio2=0x1` → `SWEET HID: key 0xe9 down (1 clients)`；随后 L3951 `gpio still down after 150 polls (~3000 ms)`（dump：`gpio held apid=25 ok=1 subtype=0x11 mode=0 vin=0 pull=0 din=0 dout=0x1 en=0x80 rt=0`、`gpio2 ref … rt=0x1`）；L4144 500 polls (~10 s)、L4343 1500 polls (~30 s) 仍 down；到 L5501 日志末 **从未出现 key=1 down=0 / gpio released**（gpio6 RT_STS 恒 0）。
+  - 卡低期间：key=2（音量下 GPIO7）多次正常 down/up（`HID 0xea down/up (1 clients)`，L3954/3962、4156/4162、4349/4355…4419/4425）；key=0 电源键 PON 正常 down/up（pon 0x5/0x4，`HID 0x30 down/up (1 clients)` 十余次，L4165–4313、4378 起）。
+  - 但全程 `SWEET FB: display off` = 0 次；`SWEET BACKLIGHT: level 2047`（L98）、`2047 -> 1024, fade 0 ms`（L3031）；电源键按下时 SpringBoard 只出现 `SWEET AKS: SpringBoard sel 17 arg0 0 in 1/0 out 0/4096 -> 0x0` 等，没有之前正常息屏时的 `SpringBoard sel 26/27 arg0 2` 与 backlight→0。→ HID 0x30 送到了，但系统没执行息屏（疑似 vol-up 的 HID 一直按住的截图组合导致；音量下键事件虽送到，用户观感仍是"电源键&音量下键都失效"）。
+- 修正旧判断：notes 下面 18:13 段里的"回归窗口在 0166（root29w2 k51 正常，root29w3 k52 起必现）"不成立 —— root29w2 只是没按过音量上键；用户 m34293 说明这问题从最开始按键能用（root10–13）就有，属偶发老问题，不是 0164/0165/0166 代码引入。m7c4n（k59 无 wifi 探针）与 root29w13（m7bv 无 0166）都卡，已把这两组 A/B 的结论从"归因"改成"排除"。
+- 缓解手段 0169 有效：root29w12（m7c4n=k59，含 0169）同一次会话：第一次 press L4009 → L4030 5 s 强制释放 → 后面 L4224 出现 `SWEET FB: display off`、L4278 `display on`（电源键恢复息屏/亮屏）；第二次 press L4328 又卡低（L4430 500 polls 仍 down，到 19:41:36 文件末未释放）。root29w13（m7bv 无 0169）则全程无 display off。
+- 真根因线索（未动 PMIC，红线只读）：所有 root 的 gpio6 `vin=0 pull=0`，gpio7 `vin=1 pull=0`；DTS key_vol_up(vol-up) power-source=1、bias-pull-up，而 gpio6 实际 VIN=0、无上拉（bootloader/内核都没配，我们只读）。同 SoC 先例 sdm660-mainline PR #69 "fix sticky volume_up button"（缺 electrical pin properties 导致 sticky）。任何 PMIC 寄存器写需用户明确授权；否则维持软件兜底 0169。
+- 手机现处于 TWRP（7a9ba189 recovery；19:57 进）；userdata = root30；最后启动内核 m7bv（root29w13 会话）。后台 job 均已结束（round29w13 capture 随 TWRP 结束；pull-ring 已 done）。
+- 待办：① 用户回来后可在 TWRP 空档继续 boot m7c4（k59：0181+0182+0169+WiFi W1–W4）测设置 Wi‑Fi 连接（root29w11 已见 wifid 起来、apple80211 应答，未见扫描列表实机操作）；② 按键问题与用户确认截图假设/是否授权 PMIC 配置写入试验；③ 研究早期 root10–13 日志里是否也出现过按键异常以佐证"老 bug"。
+
+## 前情（12-29 18:13）：**0181/0182 CI SUCCESS → m7c4 真机：HakiosWLAN IOKit 桥生效（`HakiosWLAN: a user client of type 0 is asked for: there is none` → IO80211 回落 ioctl 路径），wifid 正常启动并走 apple80211 查询：CARD_CAPABILITIES/POWER/STATE/OP_MODE/CHANNELS_INFO/HW_SUPPORTED_CHANNELS 已答，CURRENT_NETWORK(103)=error 6；VIRTUAL_IF_ROLE(96)/PARENT(97) 等被 REFUSED；等用户回来在设置里试 Wi-Fi**
 - CI：run 52493971243（push 5f7771ef，attempt 1）17:58:52 success；ART 18134021435 xnu-buildtree 27,308,886；ART 18132599244 xnu-kernel 70,796,913。
 - `tools\build-m7c4.ps1`（k59 目录 `research\artifacts\k59`；artifact 18132599244/70796913；extra 同 m7c3 `… sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a`）：kernel 27,638,104 B sha256 6b5a7cf1… md5 6F6599DA…；payload-m7c4.bin 27,065,872 B；`m2-m7c4.img` 99,789,248 B md5 `765EBC399CCEE0714C290DCBFA911651`。
 - `tools\round29w11.ps1`：18:04:27 见 TWRP adb → 18:04:34 bootloader → 18:04:37 `fastboot boot m7c4` OK → `capture root29w11` 至 18:34:37（`logs\serial-root29w11.txt`；job `pwsh-1a5ed451e0bb477f` 在跑）。
