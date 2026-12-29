@@ -1,0 +1,69 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -33,10 +33,11 @@
+ #define KEYS_CORE_PA     0x0c440000u
+ #define KEYS_OBS_PA      0x0e600000u
+ #define KEYS_CNFG_PA     0x0c40a000u
++#define KEYS_CHN_PA      0x0c600000u	/* 0184: channel windows (writes; 0x10000 per channel) */
+ #define KEYS_PON_RT      0x0810u
+ #define KEYS_NO_APID     0xffffu
+ 
+-static vm_offset_t keys_core, keys_obs, keys_cnfg;
++static vm_offset_t keys_core, keys_obs, keys_cnfg, keys_chn;
+ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID,
+     keys_gpio2_apid = KEYS_NO_APID;
+ static uint32_t keys_gpio_base, keys_gpio_key, keys_gpio2_key, keys_resin_key;
+@@ -115,16 +116,25 @@
+ 	if (apid == KEYS_NO_APID) {
+ 		return false;
+ 	}
+-	uint32_t off = 0x80u * apid;
++	/* 0184: the observer window (keys_obs) is for reads only. A write goes
++	 * through the channel's own window (0x0c600000 + 0x10000*channel), and
++	 * only when apps (system 0) owns that channel — see apollo_battery.c
++	 * chg_write()/chg_find_channel() and pinctrl-spmi-gpio. */
++	uint32_t owner = keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u;
++	if (!keys_chn || owner != 0u) {
++		printf("SWEET KEYS: write %#x to apid %u refused: channel owner=%u\n", addr, apid, owner);
++		return false;
++	}
++	vm_offset_t ch = keys_chn + 0x10000u * apid;
+ 	uint32_t cmd = ((uint32_t)(addr & 0xffu) << 4);	/* EXT_WRITEL, one byte */
+ 	sweet_spmi_bus_lock();
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(keys_obs + off + 0x10u) = value;	/* WDATA0 */
++	*(volatile uint32_t *)(ch + 0x10u) = value;	/* WDATA0 */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+-	*(volatile uint32_t *)(keys_obs + off) = cmd;
++	*(volatile uint32_t *)(ch) = cmd;	/* COMMAND */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	for (unsigned i = 0; i < 1000; ++i) {
+-		keys_last_status = keys_rd(keys_obs, off + 0x08u);
++		keys_last_status = keys_rd(ch, 0x08u);
+ 		if (keys_last_status & 1u) {
+ 			ok = !(keys_last_status & 0x0eu);
+ 			break;
+@@ -151,7 +161,8 @@
+ 	}
+ 	bool ok = keys_write(apid, 0x41u, 1u);
+ 	(void)keys_read(apid, 0x41u, &after);
+-	printf("SWEET KEYS: vin %s: 0x41 was %#x, wrote 1 (ok=%d), now %#x\n", tag, vin, ok, after);
++	printf("SWEET KEYS: vin %s: 0x41 was %#x, wrote 1 (ok=%d, status=%#x, owner=%u), now %#x\n",
++	    tag, vin, ok, keys_last_status, keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u, after);
+ }
+ 
+ /* Read-only register audit used to tell a held key from a stuck pin. */
+@@ -362,9 +373,13 @@
+ 	keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
+ 	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+ 	keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
++	keys_chn = ml_io_map(KEYS_CHN_PA, 0x200000);	/* 0184: channels 0..31, 64 KB each */
+ 	if (!keys_core || !keys_cnfg || !keys_obs) {
+ 		printf("SWEET KEYS: MMIO mapping failed\n");
+ 		return;
++	}
++	if (!keys_chn) {
++		printf("SWEET KEYS: the channel windows could not be mapped: writes will be refused\n");
+ 	}
+ 	keys_version = keys_rd(keys_core, 0);
+ 	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
