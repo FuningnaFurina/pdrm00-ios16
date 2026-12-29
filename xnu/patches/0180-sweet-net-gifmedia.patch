@@ -1,0 +1,20 @@
+--- a/bsd/dev/hakios.net.c
++++ b/bsd/dev/hakios.net.c
+@@ -237,6 +237,17 @@
+ 		/* running whenever it is up: the link is there or it is not, nothing is switched on */
+ 		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+ 		break;
++	case SIOCGIFMEDIA:
++		/* wifid asks the plain ifmediareq: its list pointer is at offset 36, not 40 */
++		list = CAST_USER_ADDR_T(media_request->ifm_ulist);
++		media_request->ifm_active = media_request->ifm_current = media[0];
++		media_request->ifm_mask = 0;
++		media_request->ifm_status = IFM_AVALID | (n->up ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
++			error = copyout(media, list, sizeof(media));
++		}
++		media_request->ifm_count = 1;
++		break;
+ 	case SIOCGIFMEDIA32:
+ 	case SIOCGIFMEDIA64:
+ 		/* what configd asks to learn whether the cable is in */
