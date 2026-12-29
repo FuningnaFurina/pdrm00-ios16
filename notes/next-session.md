@@ -1,4 +1,10 @@
-# 下一次开工（刷新于 2026-12-29 19:59）
+# 下一次开工（刷新于 2026-12-29 20:36）
+
+## 最新（12-29 20:36）：**手机运行 m7c4（k59，0181+0182+0169，WiFi W1–W4+IOKit 桥），root30 盘；round29w14 串口采集进行中（20:15:54 起 1800 s 至 20:45:54，之后 tools\continue-capture.ps1 自动续捕 4 h 写同一 logs\serial-root29w14.txt，后台 job pwsh-b530aeb436a8444a）；截至 20:35 用户尚未试 Wi‑Fi 加入（日志只有 wifid 的 get/sets 循环与 lx 周期 "NOT joined" 行，无 set_join/join）**
+- 20:14 写 tools\round29w14.ps1（= round29w11 改名）→ 20:15:08 fastboot boot m2-m7c4.img OK → capture root29w14（job pwsh-13694be343bf41dd）。日志：W3 DONE、display on、`HakiosWLAN: a user client of type 0 is asked for: there is none`、wifid 轮询 apple80211（get 12/19/1/207、96/97 REFUSED 等）；驱动保持 up，周期打印 `lx: the network is NOT joined, 0 s after it was joined: …`。
+- 20:22 写 tools\continue-capture.ps1（等 pid 34720 退出→sleep 4→sweet-serial-log.ps1 -OutFile logs\serial-root29w14.txt -WaitSec 120 -MaxSecs 14400 追加写），已作为后台 job 运行。
+- spmi-gpio 主线语义（已取回 /root/work/pinctrl-spmi-gpio.c）：subtype 0x11 = GPIO_MV → num_sources=2；0x41 DIG_VIN_CTL 直接等于 power_source（0 或 1）。DT 两个音量键 pinctrl 都是 power-source=<1>（fdt.dts 3791–3810，gpio-keys 用 phandle 0x698/0x699）；实测 gpio6 vin=0、gpio7 vin=1 → gpio6 的 VIN 电源域配置与 DT 不一致是卡低的最可能真因（bootloader/firmware 留下，Linux 层改它=写 PMIC，红线未动，待用户明确授权）。
+- 旧段（19:59）保留如下为前情；其中"回归窗口在 0166"已被排除、0169 有效、按键卡低为偶发老问题（详见 19:59 段的修正）。
 
 ## 最新（12-29 19:59）：**root29w13（m7bv=k51，0166 之前）经 TWRP ring 证实：音量上键同样卡低 → 不是 0164/0165/0166 引入；用户明确该问题从按键可用之初就有，为偶发老 bug；卡低时电源键/音量下键 HID 仍在送达，但 iOS 因 vol-up 一直按住把电源键当截图组合 → 表现为"两键失效"**
 - 串口 root29w13 的 CDC-ACM 没抓到（COM13 在但每次打开 0 字节，capture 重试 ~10 次均失败；`logs\capture-root29w13.log`）；用户 19:57 进 TWRP，`tools\pull-ring-watch.ps1 -Name 29w13 -WaitMin 180` 自动从 sda11 尾部拉取：`logs\sweetlog-29w13-watch.bin` 4,198,486 B → `logs\sweetlog-29w13-watch.txt` 365,240 B / 5501 行；boot-args 含 `… sweet_wifi=2`（即 m7bv=k51：0164+0165，无 0166/0169）。
