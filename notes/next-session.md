@@ -1,4 +1,9 @@
-# 下一次开工（刷新于 2026-12-29 21:16）
+# 下一次开工（刷新于 2026-12-29 21:36）
+
+## 最新（12-29 21:36）：**0183 CI 成功（run 52528600909，xnu-kernel artifact 18148960660 70,786,446 B）→ m7c5 已建好：k60 kernel 27,638,136 B sha256 7231753b… md5 9CFF6E6CBFC3F77B5FA6E6071B92D3B9；m2-m7c5.img 99,789,248 B md5 CDC87EC048E4857EB9073E279C690185；payload 里确认有 `SWEET KEYS: vin %s: 0x41 was` 与 `sweetvinfix`。21:35 起 round29w15 后台等 TWRP adb：一进 TWRP 自动 `fastboot boot m2-m7c5.img` 并采集 `logs\serial-root29w15.txt`（1800 s）——当前等用户进 TWRP**
+- boot-args 同 m7c4（`sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a`），0183 默认开启（无需加 boot-arg；若要关用 `sweetvinfix=0`）。
+- 验证看：init 日志 `SWEET KEYS: vin gpio: 0x41 was 0x0, wrote 1 (ok=1), now 0x1` 与 `SWEET KEYS: gpio init … vin=0x1 …`；短按音量上键音量只走一格且松手立即 `key=1 down=0`（不再有 5 s 强制释放、不再卡低）；顺带测 电源键+音量下键 截图组合、息屏/亮屏是否恢复正常。
+- 文件：本轮新增 `tools\build-m7c5.ps1`、`tools\round29w15.ps1`（已提交）；round29w14 那轮的续采 sweet-serial-log（pid 19888，至 ~00:46）可能还在写旧文件，进 TWRP 时它会自行结束，不影响。
 
 ## 最新（12-29 21:16）：**用户实测 m7c4 音量上键：按一下音量直接冲到最大。日志确认 21:00 key=1 down gpio=0 → 0169 在 5 s 时强制释放（HID e9 up）→ 但 GPIO6 原始读数一直 0（60 s 仍 down；此前一次卡了 106767 polls ≈35.6 min 才恢复）→ iOS 在这 5 秒里把音量拉满。21:12 用户明确授权：允许写这一笔 PMIC（GPIO6 的 0x41 DIG_VIN_CTL 0→1，与 DT power-source=<1> 及 gpio7 对齐）→ 已生成 0183-sweet-keys-vin-fix.patch（2632 B，dryrun/apply/identical 通过）并提交触发 CI**
 - 0183 内容：`bsd/dev/sweet_keys.c` 新增 `keys_write()`（SPMI EXT_WRITEL：opcode 0<<27 | addr<<4；WDATA0=obs+off+0x10；写 command 后轮询 status DONE 且无 0x0e 错误；全程 `sweet_spmi_bus_lock`）、`keys_fix_vin(tag, apid)`（读 0x41，若 !=1 则写 1 并读回，打印 `SWEET KEYS: vin gpio: 0x41 was 0x0, wrote 1 (ok=%d), now %#x`）；`sweet_keys_init` 在 pin_ready 之前对 gpio/gpio2 各调一次（默认开，boot-arg `sweetvinfix=0` 可关）。这是唯一写 PMIC 的代码，且只写 0x41 这一个寄存器（用户 2026-12-29 21:12 明确授权）。
