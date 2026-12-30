@@ -1,0 +1,18 @@
+--- a/bsd/dev/hakios.apple80211.c
++++ b/bsd/dev/hakios.apple80211.c
+@@ -748,5 +748,15 @@
+ 			printf("error %d\n", error);
+ 		}
+ 	}
++	/* (what is asked once the 800 above are spent: every set, and the gets that are not the scan's own flood) */
++	if (!(said < 800) && (is_set || (request->req_type != 11 && request->req_type != 103 && request->req_type != 254 &&
++	    request->req_type != 27))) {
++		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
++		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
++		    EOPNOTSUPP ? "REFUSED\n" : "");
++		if (error != 0 && error != EOPNOTSUPP) {
++			printf("error %d\n", error);
++		}
++	}
+ 	return error;
+ }
