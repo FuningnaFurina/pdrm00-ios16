@@ -1,0 +1,55 @@
+--- a/bsd/dev/hakios.apple80211.c
++++ b/bsd/dev/hakios.apple80211.c
+@@ -240,6 +240,24 @@
+ 	       request->req_len);
+ }
+ 
++/*
++ * The elements (the tagged parameters: rates, RSN, ...) for the framework, as many whole ones as fit:
++ * cutting the list between the RSN and what follows is worse than dropping the tail, and writing none
++ * at all when the caller's room is short hides both the rates and the RSN (iphont main, elements_for_ios).
++ */
++static uint16_t
++elements_for_ios(uint8_t *out, unsigned room, const uint8_t *in, unsigned length)
++{
++	unsigned at, written = 0;
++
++	for (at = 0; at + 2 <= length && at + 2 + in[at + 1] <= length && written + 2 + in[at + 1] <= room;
++	    at += 2 + in[at + 1]) {
++		memcpy(out + written, in + at, 2 + in[at + 1]);
++		written += 2 + in[at + 1];
++	}
++	return (uint16_t)written;
++}
++
+ /* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
+ static int
+ give_network(const struct apple80211req *request, const struct hakios_sta_bss *bss)
+@@ -265,8 +283,11 @@
+ 	result->ssid_length = bss->ssid_length;
+ 	memcpy(result->ssid, bss->ssid, bss->ssid_length);
+ 	result->age_ms = bss->age_ms;
+-	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
+-	memcpy(result->elements, bss->elements, result->elements_length);
++	result->elements_length = elements_for_ios(result->elements, room, bss->elements, bss->elements_length);
++	if (result->elements_length != bss->elements_length) {
++		printf("apple80211: scan %.*s: elements cut: %u of %u fit in %u\n", (int)bss->ssid_length,
++		    (const char *)bss->ssid, result->elements_length, bss->elements_length, room);
++	}
+ 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
+ 	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
+ 	    at += 2 + bss->elements[at + 1]) {
+@@ -307,7 +328,12 @@
+ 		 * for a WPA2 network ("Unable to join").
+ 		 */
+ 		uint8_t bits[13] = { 0 };
+-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		/*
++		 * 1 (TKIP) and 12 (Michael) as well: without them the framework builds no join for a
++		 * mixed WPA/WPA2 (TKIP) network and refuses with -3903 before the ASSOCIATE (iphont
++		 * 5da6d1bf22). PMF (52) and SAE (75) are left out: this driver does neither.
++		 */
++		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19 };
+ 
+ 		for (unsigned i = 0; i < sizeof(has); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));

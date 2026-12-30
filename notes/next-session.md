@@ -1,4 +1,11 @@
-# 下一次开工（刷新于 2026-12-30 16:55）
+# 下一次开工（刷新于 2026-12-30 17:50）
+## 最新（12-30 17:50）：**6 个前瞻子代理全部完成（M11–M15 + M10-wifi-join-userspace 已 commit）；WiFi join 第一嫌疑 = CARD_CAPABILITIES 缺 TKIP(1)/Michael(12) → 0188（补 2 位 + elements 前缀填充）已生成，待 commit + CI**
+- 子代理结论速览：M11 bt（先例 aTechGeekDev/ios-apollo 的 libsweet-bt；计划补丁 0188–0195，1–2 周）；M12 gpu（首选 ios-umi 的 SweetAdreno + SweetMetal2；先做 G0 空桩半天；G1 sweetgpu=3→6 为 go/no-go）；M13 cam（主摄 IMX766 等 5 槽；instantnoodle-xnu 已通预览/HEIC；首步 C1 读 ID）；M14 传感器/振动（AW8697 振动可照搬 apollo 的 haptic 驱动，3–4 天 quick win；传感器全走 SLPI/SSC 无先例，先只做 S0）；M15 delivery（docs/08 28 处需改；最终候选 root30+m7c9；交付前须复测 root30 录音≥2min；9008 材料无 firehose 需核实）。
+- WiFi join（wifi-join3，notes/M10-wifi-join-userspace.md）：get 12 现返回 `4C 46 0A 00…`（has={2,3,6,9,10,14,17,19}）缺 TKIP(bit1)/Michael(bit12)；iphont 5da6d1bf22 注释：mixed (WPA/WPA2 TKIP) 网络缺这两位会在 Associate 之前被 -3903 拒；其修复 has={1,2,3,6,9,10,12,14,17,19,52,75}（52=PMF、75=SAE）。我们只先补 1、12（不补 52/75）。第二个隐患：give_network 的 elements 全有全无（room 小则 elements_length=0，框架看不到 RSN）→ 改 elements_for_ios 按完整 IE 前缀填充（并在截断时打印诊断）。
+- 0188-sweet-apple80211-tkip-caps-and-elements.patch（2,592 B / 55 行）：改 `bsd/dev/hakios.apple80211.c` 的 get 12 has[] 与 give_network（新增 elements_for_ios + cut 打印）；dryrun/apply OK、identical True；w3 源树已应用（备份 /root/work/w3/orig-0188/hakios.apple80211.c；新 md5 db1afdd1c68adb71d0b80ab1c634ec0b）。待 commit + CI。
+- 0188 之后：若出现 `sets 20 (JOIN)`（key kind 10）而 lx 报 group cipher 非 CCMP(4) → 做 P2（移植 iphont 的 TKIP 组密钥，lx_80211.c protection()/key_set()）；若 lx 开始握手 → 看后续；若仍无 set 20 → 试 iphont main 全 12 位（+52/75）或按 M10 notes §5 判定表查。
+- m7c9（含 0187）尚未实测；0188 出来后 m7c10（k65）会同时含 0187+0188，可直接测 m7c10（0187 行照样会打印 800 条之后的 sets/gets）。待办：commit 0188 → CI → build-m7c10（k65）+ round29w20 → 用户进 TWRP 测试。
+- 手机仍运行 m7c8（root30 盘），用户离开中。
 ## 最新（12-30 16:55）：**0187 CI 成功（attempt 2）→ m7c9 已构建（k64，含 0187）；round29w19.ps1 就绪，等用户进 TWRP 测一次「点带密码网络」看 800 条后的 sets/get 流**
 - CI run 52709917100：attempt 1 被 runner starved 取消（16:30），watcher 自动 rerun，attempt 2 SUCCESS（16:51）：artifact 18224889571 xnu-kernel 70,790,499 B；18225878530 xnu-buildtree 27,310,904 B。
 - build-m7c9.ps1 填好 artifact（18224889571 / 70790499）；构建结果：kernel 27,638,224 B sha256 b49d116b6d0d97fd92b7d90fcc7bb0f1c2b3e23d1b3089c65b027c1a2b87103f md5 D45F422A4A676EE6B4A9310AB9E4CE7A；payload-m7c9.bin 27,065,984 B；m2-m7c9.img 99,789,248 B md5 973E019F7B2BD9C52698CA203E1801BA（16:54:20）。
