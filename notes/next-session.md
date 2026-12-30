@@ -1,4 +1,7 @@
-# 下一次开工（刷新于 2026-12-30 15:38）
+# 下一次开工（刷新于 2026-12-30 15:46）
+## 最新（12-30 15:46）：**开放网络也立刻 unable —— 已确认 lx 只支持 WPA2-PSK**（lx_80211.c station_join：`if (what->security != HAKIOS_STA_WPA2_PSK) { lx_tell("lx: a network without WPA2 and a passphrase is asked for: that is not built\n"); return ENOTSUP; }`；protection() 对无 RSN 的开放网络返回 "open network is not joined by this"）→ 开放网络失败是已知限制，非新问题。关键仍是 0186 诊断内核对 WPA2 网络看 `sets 20 (JOIN)` 是否到达/错误码。
+- CI：run 52704553743（head 1a66431f，0186）15:42:48 in_progress；watcher job 已在（logs\autoci-1a66431f.log）。
+- 已备 tools\build-m7c8.ps1（k63，占位 ART_ID_0186/ART_SIZE_0186）与 tools\round29w18.ps1（boot m2-m7c8.img，capture root29w18 1800 s），等 CI 取 artifact 替换占位即可构建。
 ## 最新（12-30 15:38）：**发现 apple80211 请求日志有 800 条上限**（`if (said < 800) said++`）→ 日志里「没有 set 20 (JOIN)」可能只是被截断；已出 0186 加无条件 JOIN 记录（ioctl 层）+ 越过 200 上限的 join/link 事件记录，等 CI 出 m7c8 验证
 - 用户回答（m35306）：点网络名有密码框；输完点「加入」**立刻**显示 unable to join，无加载过程。
 - 明细：root29w17 日志 wifid 的 apple80211 行止于 L7059（约 800 条后不再打）；仅 `gets 12/51…` 等前 800 条可见，无 join 记录不能作准。结构体 apple80211_assoc=592 B（key@0x48，CIPHER_PMK 6 / CIPHER_PASSPHRASE 10）；set_join 的 EINVAL 分支：req_len<offsetof(rest)=0x88、ssid 0/>32、或 key 不是 0（OPEN）/passphrase 8..63/PMK 32；成功后 `hakios_sta_ask_join` 入队返回 0，结果走 event JOIN_DONE（`join_result` 1/2/9/21）。
