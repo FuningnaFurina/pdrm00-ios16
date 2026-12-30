@@ -1,4 +1,10 @@
-# 下一次开工（刷新于 2026-12-30 15:18）
+# 下一次开工（刷新于 2026-12-30 15:27）
+## 最新（12-30 15:27）：**m7c7 用户实测：音量上键 ✅（4 次按下/松手各 6~7 行即 up，无 still down/强制释放），电源键 ✅；Wi‑Fi 扫描列表已出现（`lx: THE SCAN HEARD 19 NETWORKS`，wifid gets 11 SCAN_RESULT answered）但仍连不上，日志里从无 `set 20 (JOIN)` 请求（只有 10/22 与 383/51/422 被拒）→ 加入请求未到内核，问题在 wifid/上层**
+- 截图：用户按的是 电源+音量下（我之前说错组合）。日志显示两组 0x30/0xea 同时 down/up 均正常送达 HID（L4567-4582、L4677-4692、L4779-4794、L6851-6866）；iOS 16 全面屏截图组合应为 **电源+音量上**，等用户实测。
+- 音量上键日志（root29w17）：L4295/4301、L4376/4382、L4456/4463、L4466/4472 均 `key=1 down=1 gpio=0` → 6 行内 `down=0 gpio=0x1`；全日志 `still down|forced|held low|released after` 计数 0。VIN 修复（0183→0184）生效。
+- Wi‑Fi 现状：扫描正常（L7031 `THE SCAN HEARD 19 NETWORKS ... 919 ms`，19 AP，12 open；L7032 `a scan is over, 0`；L7033+ 19 条 `gets 11 (SCAN_RESULT) answered`）；set 类型统计：10×18 answered、51×8 REFUSED、383×15 REFUSED、25×1、22×1 answered、422×1 REFUSED；无 20 (JOIN)。L6099 set 22 (DISASSOCIATE) answered（用户点开设置 Wi‑Fi 页），L6101 set 422 REFUSED。
+- 下一步待用户描述点网络后 UI 行为（有无密码框、报错文案、转圈）；可能 wifid 因 383/51/422 被拒或 CARD_CAPABILITIES 13 字节/bit 不对而不发 join → 查 hakios.apple80211.c 各 get 的载荷与 HakiOS-apollo 对照。
+- 手机运行 m7c7（root30 盘），serial-root29w17 采集到 ~15:45（job pwsh-5244789d237642c9）；无其它后台任务。
 ## 最新（12-30 15:18）：**m7c7（k62 = 0185）已启动成功：不再 panic（过了 ~52 s 的崩溃点），display on，0184 的 VIN 写入生效 + 0185 不再占 io_submap；等用户实测音量上键/电源键/音量下键**
 - CI：run 52697306462 attempt1 15:01:21 starved→rerun，attempt2 15:10:23 SUCCESS；xnu-kernel artifact 18218839873 size 70,782,101；xnu-buildtree 18219767107 27,316,252。
 - m7c7：k62 kernel 27,638,224 B sha256 a2d7eab3237c97586d093adc01e27d0dea5fb18002c857e9f47bef4b6d119cc5 md5 4F7D575CEB487F1E86128806D7DB66EE；`port\pdrm00\shim\m2-m7c7.img` 99,789,248 B md5 47AB1515384544C42FCEF27B6B01B191（payload-m7c7.bin 27,065,984 B）。
