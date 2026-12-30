@@ -1,6 +1,6 @@
 ﻿# Build k63 (xnu + 0186 apple80211 join log: unconditional JOIN request + join/link events) and boot image m7c8.
 # Same boot args as m7c4: sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a
-# Downloads xnu-kernel artifact ART_ID_0186 (size ART_SIZE_0186) -> research\artifacts\k63\x, WSL mk-touch3.sh m7c8,
+# Downloads xnu-kernel artifact 18222715481 (size 70787090) -> research\artifacts\k63\x, WSL mk-touch3.sh m7c8,
 # Windows python make-r3-image.py -> port\pdrm00\shim\m2-m7c8.img.
 # Log: logs\build-m7c8.log
 $ErrorActionPreference = 'Stop'
@@ -9,7 +9,7 @@ Set-Location $root
 $log = 'logs\build-m7c8.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0186'; $size = 'ART_SIZE_0186'
+$art = '18222715481'; $size = '70787090'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k63'
 New-Item -ItemType Directory -Force $dest | Out-Null
