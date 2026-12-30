@@ -9,7 +9,7 @@ Set-Location $root
 $log = 'logs\build-m7c13.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0191'; $size = 'ART_SIZE_0191'
+$art = '18257170197'; $size = '71184722'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k68'
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -34,7 +34,7 @@ $cmd = "debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd
 if (-not (Test-Path 'port\pdrm00\shim\payload-m7c13.bin')) { Say "payload missing"; exit 4 }
 Say ("payload: " + (Get-Item 'port\pdrm00\shim\payload-m7c13.bin').Length + " B")
 Say "building boot image m2-m7c13.img..."
-& python tools\make-r3-image.py --template backup-pdrm00\bk\recovery-current-TWRP.img --ramdisk port\pdrm00\shim\payload-m7c13.bin --out port\pdrm00\shim\m2-m7c13.img --step 6 --delay 25 2>&1 | ForEach-Object { Say $_ }
+& python tools\make-r3-offline.py --template backup-pdrm00\bk\recovery-current-TWRP.img --ramdisk port\pdrm00\shim\payload-m7c13.bin --out port\pdrm00\shim\m2-m7c13.img --step 6 --delay 25 2>&1 | ForEach-Object { Say $_ }
 if (-not (Test-Path 'port\pdrm00\shim\m2-m7c13.img')) { Say "boot image missing"; exit 5 }
 Say ("m2-m7c13.img: " + (Get-Item 'port\pdrm00\shim\m2-m7c13.img').Length + " B md5 " + (Get-FileHash 'port\pdrm00\shim\m2-m7c13.img' -Algorithm MD5).Hash)
 Say "DONE"
