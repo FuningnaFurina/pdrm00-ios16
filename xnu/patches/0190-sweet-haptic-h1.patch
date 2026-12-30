@@ -1,0 +1,893 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1a89245..93e6b57 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -129,6 +129,7 @@ bsd/dev/sweet_guard.c			standard
+ bsd/dev/sweet_sound.c			standard
+ bsd/dev/sweet_speaker.c			standard
+ bsd/dev/sweet_mic.c			standard
++bsd/dev/sweet_haptic.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_haptic.c b/bsd/dev/sweet_haptic.c
+new file mode 100644
+index 0000000..4404b3a
+--- /dev/null
++++ b/bsd/dev/sweet_haptic.c
+@@ -0,0 +1,852 @@
++/*
++ * sweet_haptic.c -- AW8697 haptic motor of the OPPO Reno5 Pro+ (PDRM00, SM8250 "kona"), H1.
++ *
++ * The phone's device tree has an Awinic AW8697 at i2c@a8c000 (qupv3_se11, slave address 0x5a; register 0x00 reads
++ * 0x97).  Its I2C wires are gpio60 (SDA) and gpio61 (SCL); reset is gpio72, interrupt gpio47 (TLMM "south" tile,
++ * 0x0f500000).  Android's aw8697_haptic driver configures the chip in aw8697_haptic_init(); the values below are
++ * the ones apollo's driver (hakios.apollo_haptic.c) used on its AW8697 with the same configuration (mi-10t).
++ *
++ * H1 takes the apollo register code and replaces its GENI/QUP/RPMh/GCC I2C with the proven TLMM bit-bang of
++ * sweet_speaker.c (same tile, same timing).  It writes no PMIC/SPMI/clock/RPMh register and touches no other
++ * driver's pins.
++ *
++ *   sweetht=1   read-only probe: map the pins, read register 0x00 (no reset pulse, no chip register write)
++ *   sweetht=2   ... after resetting the chip through gpio72 (high 5 ms -> low 5 ms -> high 5 ms) and reading the id
++ *   sweetht=3   ... and Android's configuration (aw8697_haptic_init): soft reset, standby, PWM/boost, offset
++ *                   calibration, BEMF, boost voltage, health check, then wait for GLB_STATE == 0.  No firmware, no
++ *                   waveform, no GO: nothing vibrates in H1.
++ *   (4..6 are H2..H4, not in this patch; a larger value runs stage 3 and says so.)
++ *
++ * sweethtdelay=MS  when the bring-up thread starts, default 2000 ms (0..60000).
++ *
++ * With no sweetht (or sweetht=0) sweet_haptic_init() returns before doing anything at all: no log, no node, no
++ * map, no GPIO, no thread.  With a stage != 0 the /dev/hakios-haptic node is made synchronously in
++ * sweet_haptic_init() (the HAL opens it once and remembers a failure forever); the bring-up (map, reset, I2C) is
++ * done by the thread.  H1's d_write discards what is written and returns success: the node is there for the HAL,
++ * but there is no playback to feed yet.
++ *
++ * The register sequence follows apollo's hakios.apollo_haptic.c (which in turn follows Xiaomi's aw8697_haptic):
++ *   get/put/upd, healthy, show_registers, hardware_reset, to_standby, wait_standby, configure (AW_ID <- 0xaa ...
++ *   AW_BSTDBG4 <- 0x22); see notes/M14-haptic-h1-plan.md sections 3.3 and 3.4 for the line-by-line mapping.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++/* osfmk/arm/machine_routines.h is not exported to the BSD layer (as in sweet_speaker.c). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* kern/thread.h on this tree does not declare thread_terminate() (as in sweet_bt.c). */
++extern kern_return_t thread_terminate(thread_t thread);
++
++/* ---- the pins and the TLMM tile ----------------------------------------------------------------------------- */
++
++#define HAPTIC_TLMM_PHYS        0x0f500000ull   /* TLMM "south": one 0x1000 page per pin */
++#define HAPTIC_TLMM_SIZE        0x100000u
++
++#define PIN_SDA                 60u             /* 0x0f53c000, IO +4; DTS qupv3_se11_i2c active: gpio60, function qup11 */
++#define PIN_SCL                 61u             /* 0x0f53d000, IO +4 */
++#define PIN_IRQ                 47u             /* 0x0f52f000, IO +4; DTS aw_irq_gpio_default: pull-up input */
++#define PIN_RESET               72u             /* 0x0f548000, IO +4; no pinctrl node in DTS, driven here as GPIO output */
++
++static vm_offset_t haptic_tlmm;                 /* ml_io_map(0x0f500000, 0x100000); 0 until the thread maps it */
++
++static vm_offset_t
++haptic_pin_cfg(unsigned pin)
++{
++	return haptic_tlmm + (vm_offset_t)pin * 0x1000u;
++}
++
++static vm_offset_t
++haptic_pin_io(unsigned pin)
++{
++	return haptic_pin_cfg(pin) + 4u;
++}
++
++static uint32_t
++haptic_rd(vm_offset_t addr)
++{
++	return *(volatile uint32_t *)addr;
++}
++
++static void
++haptic_wr(vm_offset_t addr, uint32_t value)
++{
++	*(volatile uint32_t *)addr = value;
++}
++
++/*
++ * A TLMM pad's CFG: [1:0] pull (0 none, 1 down, 2 keeper, 3 up), [5:2] function (0 = GPIO),
++ * [8:6] drive strength in steps of 2 mA ((ma / 2) - 1), [9] output enable.
++ */
++static void
++haptic_cfg(unsigned pin, uint32_t pull, uint32_t ma, bool out)
++{
++	uint32_t drive = ma ? (((ma / 2u) - 1u) << 6) : 0u;
++
++	haptic_wr(haptic_pin_cfg(pin), (pull & 3u) | drive | (out ? (1u << 9) : 0u));
++}
++
++/*
++ * An open-drain style line, exactly as sweet_speaker.c's spk_line(): high = release the line (input with pull-up);
++ * low = set the output value to 0 first, then turn the output on.
++ */
++static void
++haptic_line(unsigned pin, bool high)
++{
++	if (high) {
++		haptic_cfg(pin, 3u, 2u, false);         /* cfg = 0x03 */
++	} else {
++		haptic_wr(haptic_pin_io(pin), 0u);
++		haptic_cfg(pin, 3u, 2u, true);          /* cfg = 0x203 */
++	}
++}
++
++static unsigned
++haptic_level(unsigned pin)
++{
++	return haptic_rd(haptic_pin_io(pin)) & 1u;
++}
++
++/* The reset pin is a plain push-pull output (apollo's reset_pin()): IO bit1 is the level, CFG bit9 the output. */
++static void
++haptic_reset_pin(bool high)
++{
++	haptic_wr(haptic_pin_io(PIN_RESET), high ? 2u : 0u);
++	haptic_wr(haptic_pin_cfg(PIN_RESET), 1u << 9);  /* cfg = 0x200: gpio, no pull, 2 mA, output */
++}
++
++static void
++haptic_pins_idle(void)
++{
++	haptic_line(PIN_SDA, true);
++	haptic_line(PIN_SCL, true);
++	haptic_cfg(PIN_IRQ, 3u, 2u, false);             /* gpio47: 2 mA, pull-up, input; IRQ not used in H1 */
++}
++
++/* Everything the four pads look like when the chip does not answer (or does not say 0x97). */
++static void
++haptic_dump_pin_state(void)
++{
++	printf("SWEET HAPTIC: TLMM 0x0f500000: sda gpio%u cfg=0x%x io=0x%x | scl gpio%u cfg=0x%x io=0x%x | irq gpio%u cfg=0x%x io=0x%x | reset gpio%u cfg=0x%x io=0x%x\n",
++	    PIN_SDA, haptic_rd(haptic_pin_cfg(PIN_SDA)), haptic_rd(haptic_pin_io(PIN_SDA)),
++	    PIN_SCL, haptic_rd(haptic_pin_cfg(PIN_SCL)), haptic_rd(haptic_pin_io(PIN_SCL)),
++	    PIN_IRQ, haptic_rd(haptic_pin_cfg(PIN_IRQ)), haptic_rd(haptic_pin_io(PIN_IRQ)),
++	    PIN_RESET, haptic_rd(haptic_pin_cfg(PIN_RESET)), haptic_rd(haptic_pin_io(PIN_RESET)));
++	printf("SWEET HAPTIC: expected: sda/scl/irq inputs with pull-up (cfg 0x3, io bit0 = 1 if the line is high; an external pull-up may be absent), reset as an output when driven (cfg 0x200, io 0x2 high / 0x0 low; stage 1 leaves it as the bootloader left it); cfg 0x0 or 0xffffffff means the wrong TLMM tile\n");
++}
++
++/* Delay of one half bit cell; sweet_speaker.c's spk_delay().  If the bus needs it slower, raise this to 6 or 8. */
++static void
++haptic_delay(void)
++{
++	delay(4);
++}
++
++static void
++haptic_wait_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++/* ---- I2C on gpio60/gpio61, bit-banged as sweet_speaker.c does for the speaker ------------------------------- */
++
++#define AW_ADDRESS              0x5a            /* 7-bit address of the aw8697 (write byte 0xb4, read byte 0xb5) */
++#define HAPTIC_SCL_POLLS        25000u          /* release SCL and wait for it to read high, at most this many 1 us polls */
++
++/* Release SCL and wait until it is high; ETIMEDOUT (after saying so) if a slave holds it low. */
++static int
++haptic_scl_high(void)
++{
++	haptic_line(PIN_SCL, true);
++	for (unsigned i = 0; i < HAPTIC_SCL_POLLS; i++) {
++		if (haptic_level(PIN_SCL)) {
++			return 0;
++		}
++		delay(1);
++	}
++	printf("SWEET HAPTIC: scl high timeout\n");
++	return ETIMEDOUT;
++}
++
++/* START (and repeated START): SDA released, SCL released, SDA low, SCL low. */
++static int
++haptic_start(void)
++{
++	haptic_line(PIN_SDA, true);
++	if (haptic_scl_high() != 0) {
++		return ETIMEDOUT;
++	}
++	haptic_delay();
++	haptic_line(PIN_SDA, false);
++	haptic_delay();
++	haptic_line(PIN_SCL, false);
++	haptic_delay();
++	return 0;
++}
++
++/* STOP: SDA low, SCL released, SDA released. */
++static void
++haptic_stop(void)
++{
++	haptic_line(PIN_SDA, false);
++	haptic_delay();
++	(void)haptic_scl_high();
++	haptic_delay();
++	haptic_line(PIN_SDA, true);
++	haptic_delay();
++}
++
++/* One byte, MSB first, then the ninth clock for the slave's ACK (SDA low = ACK).  ENXIO on NACK, ETIMEDOUT if SCL sticks. */
++static int
++haptic_tx(uint8_t byte)
++{
++	int nack;
++
++	for (int i = 7; i >= 0; i--) {
++		haptic_line(PIN_SDA, ((byte >> i) & 1u) != 0);
++		haptic_delay();
++		if (haptic_scl_high() != 0) {
++			return ETIMEDOUT;
++		}
++		haptic_delay();
++		haptic_line(PIN_SCL, false);
++		haptic_delay();
++	}
++	haptic_line(PIN_SDA, true);
++	haptic_delay();
++	if (haptic_scl_high() != 0) {
++		haptic_line(PIN_SCL, false);
++		return ETIMEDOUT;
++	}
++	haptic_delay();
++	nack = haptic_level(PIN_SDA) ? 1 : 0;
++	haptic_line(PIN_SCL, false);
++	haptic_delay();
++	return nack ? ENXIO : 0;
++}
++
++/* One byte, MSB first; ack=true sends ACK (drive SDA low on the ninth clock), ack=false sends NACK. */
++static uint8_t
++haptic_rx(bool ack)
++{
++	uint8_t byte = 0;
++
++	haptic_line(PIN_SDA, true);
++	for (int i = 7; i >= 0; i--) {
++		haptic_delay();
++		(void)haptic_scl_high();
++		haptic_delay();
++		if (haptic_level(PIN_SDA)) {
++			byte = (uint8_t)(byte | (1u << i));
++		}
++		haptic_line(PIN_SCL, false);
++	}
++	haptic_line(PIN_SDA, !ack);
++	haptic_delay();
++	(void)haptic_scl_high();
++	haptic_delay();
++	haptic_line(PIN_SCL, false);
++	haptic_line(PIN_SDA, true);
++	haptic_delay();
++	return byte;
++}
++
++/*
++ * Nine SCL pulses and a STOP: only the two wires are touched, never the chip's registers.  Used between id
++ * attempts (and after a transfer that was cut short), so a slave left mid-byte lets go of SDA.
++ */
++static void
++haptic_recover(void)
++{
++	haptic_line(PIN_SDA, true);
++	for (int i = 0; i < 9; i++) {
++		haptic_line(PIN_SCL, false);
++		haptic_delay();
++		(void)haptic_scl_high();
++		haptic_delay();
++	}
++	haptic_stop();
++}
++
++/*
++ * Register transfers, 7-bit address 0x5a (write byte 0xb4, read byte 0xb5), 8-bit register address, auto-increment.
++ *   read:  START, 0xb4, reg, repeated START, 0xb5, buf[0] ACK ... buf[n-2] ACK, buf[n-1] NACK, STOP
++ *   write: START, 0xb4, reg, values[0..n-1], STOP
++ * Both return 0 or the errno of the failed transfer (also kept in haptic_bus_error for the caller's log line).
++ */
++static int haptic_bus_error;
++
++static int
++haptic_read_regs(uint8_t reg, uint8_t *values, unsigned count)
++{
++	int error;
++
++	if ((error = haptic_start()) != 0) {
++		haptic_bus_error = error;
++		return error;
++	}
++	if ((error = haptic_tx((uint8_t)(AW_ADDRESS << 1))) != 0) {
++		goto fail;
++	}
++	if ((error = haptic_tx(reg)) != 0) {
++		goto fail;
++	}
++	if ((error = haptic_start()) != 0) {            /* repeated START */
++		goto fail;
++	}
++	if ((error = haptic_tx((uint8_t)((AW_ADDRESS << 1) | 1u))) != 0) {
++		goto fail;
++	}
++	for (unsigned i = 0; i < count; i++) {
++		values[i] = haptic_rx(i + 1 < count);    /* ACK all but the last byte */
++	}
++	haptic_stop();
++	haptic_bus_error = 0;
++	return 0;
++
++fail:
++	haptic_stop();
++	haptic_bus_error = error;
++	return error;
++}
++
++static int
++haptic_write_regs(uint8_t reg, const uint8_t *values, unsigned count)
++{
++	int error;
++
++	if ((error = haptic_start()) != 0) {
++		haptic_bus_error = error;
++		return error;
++	}
++	if ((error = haptic_tx((uint8_t)(AW_ADDRESS << 1))) != 0) {
++		goto fail;
++	}
++	if ((error = haptic_tx(reg)) != 0) {
++		goto fail;
++	}
++	for (unsigned i = 0; i < count; i++) {
++		if ((error = haptic_tx(values[i])) != 0) {
++			goto fail;
++		}
++	}
++	haptic_stop();
++	haptic_bus_error = 0;
++	return 0;
++
++fail:
++	haptic_stop();
++	haptic_bus_error = error;
++	return error;
++}
++
++/* ---- the chip's registers (aw8697_reg.h, as in apollo's hakios.apollo_haptic.c) ----------------------------- */
++
++#define AW_ID                   0x00            /* read: 0x97; write 0xaa: a soft reset */
++#define AW_SYSST                0x01
++#define AW_SYSINT               0x02            /* read: cleared; [7] boost, [6] over-voltage, [5] UVLO, [2] OC, [1] OT */
++#define AW_SYSINTM              0x03            /* [5] UVLO masked */
++#define AW_SYSCTRL              0x04            /* [5] RAMINIT, [3:2] play mode (0 RAM), [1] boost (0 bypass), [0] standby */
++#define AW_GO                   0x05            /* H2/H3: start; never written in H1 */
++#define AW_WAVSEQ1              0x07            /* H2/H3: waveform sequence; never written in H1 */
++#define AW_WAVSEQ2              0x08            /* H2/H3: waveform sequence; never written in H1 */
++#define AW_WAVLOOP1             0x0f            /* H2/H3: [7:4] how often the first is repeated, 15: forever */
++#define AW_BASEADDRH            0x21            /* H2: RAM waveform table */
++#define AW_BASEADDRL            0x22
++#define AW_FIFO_AEH             0x23            /* H2: RAM waveform table */
++#define AW_FIFO_AEL             0x24
++#define AW_FIFO_AFH             0x25
++#define AW_FIFO_AFL             0x26
++#define AW_PWMPRC               0x2d            /* [7] the motor's protection */
++#define AW_PWMDBG               0x2e            /* [6:5] the PWM rate: 2 is 24 kHz */
++#define AW_BSTDBG1              0x31            /* DT vib_bstdbg */
++#define AW_BSTDBG2              0x32
++#define AW_BSTDBG3              0x33
++#define AW_BSTCFG               0x34            /* [2:0] the boost's peak current: 5 is 3.5 A */
++#define AW_ANADBG               0x35            /* [3:2] the over-current limit: 3 is 4.65 A */
++#define AW_DATDBG               0x39            /* H4: the gain */
++#define AW_BSTDBG4              0x3a            /* [5:1] the boost's voltage */
++#define AW_PRLVL                0x3e            /* [7] the protection */
++#define AW_RAMADDRH             0x40            /* H2: RAM address; never touched (or read) in H1 */
++#define AW_RAMADDRL             0x41
++#define AW_RAMDATA              0x42            /* H2: RAM data port; reading it has effects, show_registers() skips it */
++#define AW_GLB_STATE            0x46            /* [3:0] 0: standby */
++#define AW_BST_AUTO             0x47            /* [2] automatic boost */
++#define AW_TSET                 0x4d            /* DT vib_tset */
++#define AW_R_SPARE              0x5d            /* DT vib_r_spare */
++#define AW_DETCTRL              0x5f            /* [5] protection: no action, [0] the offset diagnosis */
++#define AW_ADCTEST              0x66            /* [6] vbat compensation in hardware */
++#define AW_BEMF_VTHH_H          0x74            /* DT vib_bemf_config: 0x74..0x77 */
++#define AW_CHIPID               0x97
++
++#define SYSINT_FAULTS           0xe6            /* [7] boost, [6] over-voltage, [5] UVLO, [2] OC, [1] OT */
++#define BST_VOL_RAM             0x11            /* DT vib_bst_vol_ram */
++
++#define HAPTIC_ID_ATTEMPTS      3u              /* id reads before stage 1/2 give up */
++#define HAPTIC_OFFSET_POLLS     500u            /* DETCTRL bit0 polls, 1 ms apart (apollo: 500) */
++
++/* ---- the apollo layer: get / put / upd / healthy / show_registers ------------------------------------------- */
++
++static bool haptic_broken;                      /* give_up(): put()/upd() write nothing more */
++static uint32_t haptic_states_seen;             /* GLB_STATE states seen by the last haptic_wait_standby(), a bit each */
++
++/*
++ * Stop touching the chip.  Apollo's give_up() also pulls reset low right here; H1 does that in the thread after
++ * the optional register dump, so the dump still has a chip to read.  Either way the chip is held in reset at the
++ * end of a failed stage 2/3 and no register is written again (put() and upd() check haptic_broken).
++ */
++static void
++haptic_give_up(const char *why)
++{
++	if (haptic_broken) {
++		return;
++	}
++	haptic_broken = true;
++	printf("SWEET HAPTIC: giving up: %s\n", why);
++}
++
++static bool
++haptic_get(uint8_t reg, uint8_t *value)
++{
++	int error = haptic_read_regs(reg, value, 1);
++
++	if (error != 0) {
++		printf("SWEET HAPTIC: register 0x%02x not read (errno %d)\n", reg, error);
++		return false;
++	}
++	return true;
++}
++
++/* One register written and read back; a value that reads back differently is said (some bits need not read back), not fatal. */
++static bool
++haptic_put(uint8_t reg, uint8_t value)
++{
++	uint8_t after = 0;
++
++	if (haptic_broken) {
++		return false;
++	}
++	if (haptic_write_regs(reg, &value, 1) != 0) {
++		printf("SWEET HAPTIC: write 0x%02x <- 0x%02x NOT ACKNOWLEDGED (errno %d)\n", reg, value, haptic_bus_error);
++		haptic_give_up("a register write was not acknowledged");
++		return false;
++	}
++	if (!haptic_get(reg, &after)) {
++		haptic_give_up("a register could not be read back");
++		return false;
++	}
++	printf("SWEET HAPTIC: write 0x%02x <- 0x%02x, reads 0x%02x%s\n", reg, value, after, after == value ? "" : " (different, not fatal)");
++	return true;
++}
++
++/* A register's bits `mask' set to `value', the others left as they are (aw8697_i2c_write_bits()). */
++static bool
++haptic_upd(uint8_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t old = 0;
++
++	if (haptic_broken) {
++		return false;
++	}
++	if (!haptic_get(reg, &old)) {
++		haptic_give_up("a register could not be read");
++		return false;
++	}
++	return haptic_put(reg, (uint8_t)((old & (uint8_t)~mask) | (value & mask)));
++}
++
++/*
++ * The chip's interrupt flags (reading SYSINT clears them): false, and the chip given up on, if one is a fault.
++ * Under-voltage and boost error alone are told, not faults: Xiaomi's aw8697.c masks UVLO in standby and switches
++ * the boost-error interrupt off; apollo's driver found the chip reporting both at rest and kept going.
++ */
++static bool
++haptic_healthy(const char *when)
++{
++	uint8_t flags = 0;
++
++	if (!haptic_get(AW_SYSINT, &flags)) {
++		haptic_give_up("the interrupt flags could not be read");
++		return false;
++	}
++	if (flags & 0x20) {
++		printf("SWEET HAPTIC: healthy: %s: the chip reports under-voltage (SYSINT 0x%02x): told, not a fault (as Xiaomi's driver)\n", when, flags);
++	}
++	if (flags & 0x80) {
++		static unsigned told;
++
++		if (told++ < 4) {
++			printf("SWEET HAPTIC: healthy: %s: the chip reports a boost error (SYSINT 0x%02x): told, not a fault (Xiaomi's driver masks it)\n", when, flags);
++		}
++	}
++	if (flags & SYSINT_FAULTS & ~0xa0) {
++		printf("SWEET HAPTIC: healthy: %s: the chip reports fault flags 0x%02x:%s%s%s%s%s\n", when, flags,
++		    (flags & 0x80) ? " BOOST ERROR" : "", (flags & 0x40) ? " OVER-VOLTAGE" : "",
++		    (flags & 0x20) ? " UNDER-VOLTAGE" : "", (flags & 0x04) ? " OVER-CURRENT" : "",
++		    (flags & 0x02) ? " OVER-TEMPERATURE" : "");
++		haptic_give_up("a fault");
++		return false;
++	}
++	printf("SWEET HAPTIC: healthy: %s: SYSINT 0x%02x, no fault\n", when, flags);
++	return true;
++}
++
++/* The registers as they are; SYSINT (reading clears it), 0x06 and the RTP/RAM data port are never read. */
++static void
++haptic_show_registers(void)
++{
++	printf("SWEET HAPTIC: registers 0x00..0x7f (SYSINT, 0x06 and RAMDATA skipped):\n");
++	for (unsigned base = 0; base < 0x80; base += 8) {
++		uint8_t values[8];
++		bool ok = true;
++
++		for (unsigned i = 0; i < 8; i++) {
++			unsigned reg = base + i;
++
++			values[i] = 0;
++			if (reg == AW_SYSINT || reg == 0x06 || reg == AW_RAMDATA) {
++				continue;
++			}
++			ok &= haptic_get((uint8_t)reg, &values[i]);
++		}
++		printf("SWEET HAPTIC: 0x%02x: %02x %02x %02x %02x %02x %02x %02x %02x\n", base,
++		    values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
++		if (!ok) {
++			return;
++		}
++	}
++}
++
++/* aw8697_haptic_play_mode(STANDBY) */
++static bool
++haptic_to_standby(void)
++{
++	return haptic_upd(AW_SYSINTM, 0x20, 0x20) && haptic_upd(AW_SYSCTRL, 0x01, 0x01);
++}
++
++/* Until the chip says it is in standby (GLB_STATE & 0xf == 0), at most `ms'; states_seen gets a bit per state seen. */
++static bool
++haptic_wait_standby(unsigned ms)
++{
++	haptic_states_seen = 0;
++	for (unsigned waited = 0; waited <= ms; waited += 2) {
++		uint8_t state = 0xff;
++
++		if (!haptic_get(AW_GLB_STATE, &state)) {
++			return false;
++		}
++		haptic_states_seen |= 1u << (state & 0x0f);
++		if ((state & 0x0f) == 0) {
++			return true;
++		}
++		haptic_wait_ms(2);
++	}
++	return false;
++}
++
++/* aw8697_hw_reset(): gpio72 high 5 ms, low 5 ms, high 5 ms; gpio47 made a pull-up input first, as apollo does. */
++static void
++haptic_hardware_reset(void)
++{
++	haptic_cfg(PIN_IRQ, 3u, 2u, false);
++	haptic_reset_pin(true);
++	haptic_wait_ms(5);
++	haptic_reset_pin(false);
++	haptic_wait_ms(5);
++	haptic_reset_pin(true);
++	haptic_wait_ms(5);
++}
++
++/*
++ * aw8697_haptic_init(): Android's configuration, in apollo's exact order.  Only called for sweetht >= 3.
++ *   soft reset (AW_ID <- 0xaa, id back to 0x97) -> standby -> PWM/boost/TSET/R_SPARE -> ANADBG/BSTCFG/DETCTRL/
++ *   PWMPRC/PRLVL/BST_AUTO -> offset calibration (RAMINIT, DETCTRL bit0 poll, RAMINIT off) -> ADCTEST -> BEMF ->
++ *   BSTDBG4 boost voltage -> healthy.  No AW_GO, no WAVSEQ*, no firmware: the configuration ends in standby.
++ */
++static bool
++haptic_configure(void)
++{
++	static const uint8_t bemf[4] = { 0x00, 0x08, 0x03, 0xf8 };     /* DT vib_bemf_config */
++	const uint8_t softreset = 0xaa;
++	uint8_t id = 0;
++	uint8_t value = 1;
++	bool done = false;
++	bool read_ok = true;
++
++	/* aw8697_haptic_softreset() */
++	if (haptic_write_regs(AW_ID, &softreset, 1) != 0) {
++		printf("SWEET HAPTIC: write 0x00 <- 0xaa NOT ACKNOWLEDGED (errno %d)\n", haptic_bus_error);
++		haptic_give_up("the soft reset was not acknowledged");
++		return false;
++	}
++	haptic_wait_ms(2);
++	if (!haptic_get(AW_ID, &id)) {
++		haptic_give_up("the chip id could not be read after the soft reset");
++		return false;
++	}
++	if (id != AW_CHIPID) {
++		printf("SWEET HAPTIC: after the soft reset the chip id is 0x%02x, expected 0x97\n", id);
++		haptic_give_up("the chip does not answer as an AW8697 after its soft reset");
++		return false;
++	}
++	if (!haptic_to_standby() ||
++	    !haptic_upd(AW_PWMDBG, 0x60, 2 << 5) ||                                         /* 24 kHz */
++	    !haptic_put(AW_BSTDBG1, 0x30) || !haptic_put(AW_BSTDBG2, 0xeb) || !haptic_put(AW_BSTDBG3, 0xd4) ||  /* DT vib_bstdbg */
++	    !haptic_put(AW_TSET, 0x12) || !haptic_put(AW_R_SPARE, 0x68) ||                  /* DT vib_tset, vib_r_spare */
++	    !haptic_upd(AW_ANADBG, 0x0c, 3 << 2) || !haptic_upd(AW_BSTCFG, 0x07, 5) ||
++	    !haptic_upd(AW_DETCTRL, 0x20, 0x20) || !haptic_upd(AW_PWMPRC, 0x80, 0) ||      /* the motor protection off */
++	    !haptic_upd(AW_PRLVL, 0x80, 0) || !haptic_upd(AW_BST_AUTO, 0x04, 0)) {
++		return false;
++	}
++
++	/* aw8697_haptic_offset_calibration(): RAMINIT on, the diagnosis run, RAMINIT off */
++	if (!haptic_upd(AW_SYSCTRL, 0x20, 0x20) || !haptic_upd(AW_DETCTRL, 0x01, 0x01)) {
++		return false;
++	}
++	for (unsigned i = 0; i < HAPTIC_OFFSET_POLLS; i++) {
++		if (!haptic_get(AW_DETCTRL, &value)) {
++			read_ok = false;
++			break;
++		}
++		if (!(value & 1)) {
++			done = true;
++			break;
++		}
++		haptic_wait_ms(1);
++	}
++	if (done) {
++		printf("SWEET HAPTIC: offset calibration done (DETCTRL 0x%02x)\n", value);
++	} else if (read_ok) {
++		/* apollo's loop just runs out and goes on; say so, the health check and GLB_STATE follow */
++		printf("SWEET HAPTIC: offset calibration: DETCTRL bit0 still set after %u ms (DETCTRL 0x%02x); continuing as apollo's driver does\n",
++		    HAPTIC_OFFSET_POLLS, value);
++	}
++	/* (if DETCTRL could not be read, the next upd() fails in get() and gives up) */
++	if (!haptic_upd(AW_SYSCTRL, 0x20, 0) || !haptic_upd(AW_ADCTEST, 0x40, 0x40)) {
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (!haptic_put((uint8_t)(AW_BEMF_VTHH_H + i), bemf[i])) {
++			return false;
++		}
++	}
++	if (!haptic_upd(AW_BSTDBG4, 0x3e, BST_VOL_RAM << 1)) {          /* 0x22: the boost's voltage for RAM playback */
++		return false;
++	}
++	printf("SWEET HAPTIC: Android's configuration is written\n");
++	return haptic_healthy("after the configuration");
++}
++
++/* ---- the id, with retries ----------------------------------------------------------------------------------- */
++
++/*
++ * Read the chip id (register 0x00) up to HAPTIC_ID_ATTEMPTS times.  A read that is not acknowledged (errno != 0)
++ * and a chip that answers something other than 0x97 are both retried, each after haptic_recover() and 5 ms; the
++ * recover only pulses SCL/SDA (stage 1 may do that too, it writes no chip register).  *attempts_out is how many
++ * reads were tried, *id_out and *error_out the last read's byte and errno (errno 0 = the chip ACKed).
++ */
++static bool
++haptic_chip_id(uint8_t *id_out, unsigned *attempts_out, int *error_out)
++{
++	uint8_t id = 0;
++	int error = 0;
++	unsigned tries = 0;
++
++	for (unsigned i = 0; i < HAPTIC_ID_ATTEMPTS; i++) {
++		tries = i + 1;
++		id = 0;
++		error = haptic_read_regs(AW_ID, &id, 1);
++		if (error != 0) {
++			printf("SWEET HAPTIC: attempt %u: nobody answers at 0x5a on sda=gpio%u/scl=gpio%u (errno %d)\n",
++			    tries, PIN_SDA, PIN_SCL, error);
++		} else if (id != AW_CHIPID) {
++			printf("SWEET HAPTIC: attempt %u: the chip at 0x5a says 0x%02x: NOT THE AW8697 EXPECTED (expected 0x97)\n", tries, id);
++		} else {
++			printf("SWEET HAPTIC: attempt %u: the chip at 0x5a says 0x97 (aw8697)\n", tries);
++			break;
++		}
++		if (tries < HAPTIC_ID_ATTEMPTS) {
++			haptic_recover();
++			haptic_wait_ms(5);
++		}
++	}
++	*attempts_out = tries;
++	*id_out = id;
++	*error_out = error;
++	return error == 0 && id == AW_CHIPID;
++}
++
++/* ---- boot args, the bring-up thread, the node ----------------------------------------------------------------- */
++
++static uint32_t haptic_stage;                   /* sweetht: 0 off, 1 probe, 2 reset + id, 3 + configure */
++static uint32_t haptic_start_after_ms = 2000;   /* sweethtdelay, ms */
++
++static bool
++haptic_map_pins(void)
++{
++	if (haptic_tlmm == 0) {
++		haptic_tlmm = ml_io_map((vm_offset_t)HAPTIC_TLMM_PHYS, HAPTIC_TLMM_SIZE);
++	}
++	if (haptic_tlmm == 0) {
++		printf("SWEET HAPTIC: ml_io_map(TLMM 0x%llx, 0x%x) failed; no pin can be touched\n",
++		    (unsigned long long)HAPTIC_TLMM_PHYS, HAPTIC_TLMM_SIZE);
++		return false;
++	}
++	/* the addresses these four pins land on: 0x0f500000 + pin * 0x1000 */
++	printf("SWEET HAPTIC: mapped TLMM 0x0f500000: sda=gpio60@0x0f53c000 scl=gpio61@0x0f53d000 irq=gpio47@0x0f52f000 reset=gpio72@0x0f548000\n");
++	return true;
++}
++
++static void
++sweet_haptic_thread(__unused void *unused, __unused wait_result_t result)
++{
++	uint8_t id = 0;
++	unsigned attempts = 0;
++	int error = 0;
++
++	if (haptic_start_after_ms != 0) {
++		delay_for_interval(haptic_start_after_ms, 1000 * NSEC_PER_USEC);
++	}
++	printf("SWEET HAPTIC: stage %u: %s\n", haptic_stage,
++	    haptic_stage == 1 ? "read-only probe (no reset toggle, no chip register writes)" :
++	    haptic_stage == 2 ? "reset gpio72 and read the chip id" :
++	    "reset, read the chip id and configure (no firmware)");
++
++	if (!haptic_map_pins()) {
++		goto done;
++	}
++	haptic_pins_idle();
++	printf("SWEET HAPTIC: pins idle: sda=%u scl=%u irq=%u (1 = high), reset cfg=0x%x io=0x%x\n",
++	    haptic_level(PIN_SDA), haptic_level(PIN_SCL), haptic_level(PIN_IRQ),
++	    haptic_rd(haptic_pin_cfg(PIN_RESET)), haptic_rd(haptic_pin_io(PIN_RESET)));
++
++	if (haptic_stage >= 2) {
++		printf("SWEET HAPTIC: reset gpio72 -> high 5 ms, low 5 ms, high 5 ms\n");
++		haptic_hardware_reset();
++	} else {
++		printf("SWEET HAPTIC: read-only probe: reset gpio72 left as bootloader left it\n");
++	}
++
++	if (!haptic_chip_id(&id, &attempts, &error)) {
++		haptic_dump_pin_state();
++		if (error != 0) {
++			printf("SWEET HAPTIC: chip id not read at 0x5a: expected 0x97 (sda=%u scl=%u, errno %d, %u attempt(s))\n",
++			    PIN_SDA, PIN_SCL, error, attempts);
++		} else {
++			printf("SWEET HAPTIC: chip id 0x%02x at 0x5a: expected 0x97 (sda=%u scl=%u, %u attempt(s))\n",
++			    id, PIN_SDA, PIN_SCL, attempts);
++			if (haptic_stage >= 2) {
++				haptic_show_registers();        /* the chip answers, but is not an AW8697: what is it? */
++			}
++		}
++		if (haptic_stage >= 2) {
++			haptic_reset_pin(false);
++			printf("SWEET HAPTIC: reset gpio72 held low\n");
++		} else {
++			printf("SWEET HAPTIC: reset untouched (stage 1)\n");
++		}
++		goto done;
++	}
++	printf("SWEET HAPTIC: chip id 0x97 (aw8697) at 0x5a after %u attempt(s)\n", attempts);
++
++	if (haptic_stage >= 3) {
++		if (!haptic_configure()) {
++			printf("SWEET HAPTIC: configure failed; register dump follows\n");
++			haptic_show_registers();
++			haptic_reset_pin(false);
++			printf("SWEET HAPTIC: reset gpio72 held low\n");
++			goto done;
++		}
++		if (!haptic_wait_standby(250)) {
++			printf("SWEET HAPTIC: GLB_STATE did not reach standby within 250 ms (states bitmap 0x%x)\n", haptic_states_seen);
++			haptic_show_registers();
++			haptic_reset_pin(false);
++			printf("SWEET HAPTIC: reset gpio72 held low\n");
++			goto done;
++		}
++		printf("SWEET HAPTIC: GLB_STATE 0x00 (standby); configuration done\n");
++	}
++
++done:
++	printf("SWEET HAPTIC: done (stage %u)\n", haptic_stage);
++	(void)thread_terminate(current_thread());
++}
++
++/* ---- /dev/hakios-haptic ------------------------------------------------------------------------------------- */
++
++static int
++sweet_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++/*
++ * H1: no playback.  Accept and drop whatever is written, so the HAL's write() never fails or blocks; H4 replaces
++ * this with the sample ring and serve().
++ */
++static int
++sweet_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uio_setresid(uio, 0);
++	return 0;
++}
++
++static const struct cdevsw sweet_haptic_cdevsw = {
++	.d_open = sweet_haptic_open, .d_close = sweet_haptic_open, .d_read = eno_rdwrt, .d_write = sweet_haptic_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++/*
++ * Called from sweet_ufs_init() after sweet_bt_init(), early in boot.  With no sweetht (or sweetht=0) this returns
++ * at once: no log, no node, no map, no GPIO, no thread.  Otherwise the node is made here, synchronously, and the
++ * bring-up is handed to a thread; this function itself does no I2C, no reset and no waiting.
++ */
++void
++sweet_haptic_init(void)
++{
++	thread_t thread;
++	int major;
++
++	if (!PE_parse_boot_argn("sweetht", &haptic_stage, sizeof(haptic_stage)) || haptic_stage == 0) {
++		return;
++	}
++	if (haptic_stage > 3) {
++		printf("SWEET HAPTIC: sweetht=%u: this patch only has stages 1..3 (no firmware, no playback); using stage 3\n", haptic_stage);
++		haptic_stage = 3;
++	}
++	if (!PE_parse_boot_argn("sweethtdelay", &haptic_start_after_ms, sizeof(haptic_start_after_ms))) {
++		haptic_start_after_ms = 2000;
++	}
++	if (haptic_start_after_ms > 60000) {
++		haptic_start_after_ms = 60000;
++	}
++	printf("SWEET HAPTIC: boot args: sweetht=%u, sweethtdelay=%u ms (stage %u)\n", haptic_stage, haptic_start_after_ms, haptic_stage);
++
++	/* The HAL opens /dev/hakios-haptic at its first Actuator write and caches a failure for good: make it now. */
++	major = cdevsw_add(-1, &sweet_haptic_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		printf("SWEET HAPTIC: cannot create /dev/hakios-haptic (major %d)\n", major);
++		return;
++	}
++	printf("SWEET HAPTIC: /dev/hakios-haptic ready (major %d), sweetht=%u, sweethtdelay=%u ms\n", major, haptic_stage, haptic_start_after_ms);
++	if (kernel_thread_start(sweet_haptic_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "sweet-haptic");
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET HAPTIC: kernel_thread_start failed; the node stays and drops writes\n");
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5e51fa2..88a8590 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -57,6 +57,7 @@ extern void sweet_adsp_init(void);
+ extern void sweet_audio_init(void);
+ extern void sweet_wifi_init(void);
+ extern void sweet_bt_init(void);
++extern void sweet_haptic_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -671,6 +672,10 @@ sweet_ufs_init(void)
+ 	 * Wi-Fi votes (TCS2) and station are already up. It starts its own thread and returns;
+ 	 * with no sweetbt= argument it returns at once. */
+ 	sweet_bt_init();
++	/* H1 haptic (after 0189; boot-arg sweetht=N, default off): creates
++	 * /dev/hakios-haptic early, then brings AW8697 up in its own thread.
++	 * Without sweetht= it returns before mapping anything. */
++	sweet_haptic_init();
+ 	return 0;
+ }
+ 
