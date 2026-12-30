@@ -9,7 +9,7 @@ Set-Location $root
 $log = 'logs\build-m7c7.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0185'; $size = 'ART_SIZE_0185'
+$art = '18218839873'; $size = '70782101'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k62'
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -37,6 +37,7 @@ Say "building boot image m2-m7c7.img..."
 if (-not (Test-Path 'port\pdrm00\shim\m2-m7c7.img')) { Say "boot image missing"; exit 5 }
 Say ("m2-m7c7.img: " + (Get-Item 'port\pdrm00\shim\m2-m7c7.img').Length + " B md5 " + (Get-FileHash 'port\pdrm00\shim\m2-m7c7.img' -Algorithm MD5).Hash)
 Say "DONE"
+
 
 
 

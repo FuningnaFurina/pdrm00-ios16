@@ -1,4 +1,10 @@
-# 下一次开工（刷新于 2026-12-30 14:47）
+# 下一次开工（刷新于 2026-12-30 15:18）
+## 最新（12-30 15:18）：**m7c7（k62 = 0185）已启动成功：不再 panic（过了 ~52 s 的崩溃点），display on，0184 的 VIN 写入生效 + 0185 不再占 io_submap；等用户实测音量上键/电源键/音量下键**
+- CI：run 52697306462 attempt1 15:01:21 starved→rerun，attempt2 15:10:23 SUCCESS；xnu-kernel artifact 18218839873 size 70,782,101；xnu-buildtree 18219767107 27,316,252。
+- m7c7：k62 kernel 27,638,224 B sha256 a2d7eab3237c97586d093adc01e27d0dea5fb18002c857e9f47bef4b6d119cc5 md5 4F7D575CEB487F1E86128806D7DB66EE；`port\pdrm00\shim\m2-m7c7.img` 99,789,248 B md5 47AB1515384544C42FCEF27B6B01B191（payload-m7c7.bin 27,065,984 B）。
+- 15:15:06 `fastboot boot m2-m7c7.img`（TWRP adb）；`logs\serial-root29w17.txt`：L113 `SWEET KEYS: vin gpio: 0x41 was 0, wrote 1 (ok=1, status=0x1, owner=0), now 0x1`；L114 `gpio init apid=25 ... vin=0x1 ... rt=0x1`；L589 W3 DONE；L1536 exec SpringBoard；L3213 `SWEET FB: display on`；到 15:17:25 文件 268,741 B 持续增长，无 panic。round29w17 capture 到 ~15:45:06（job pwsh-5244789d237642c9）。
+- 待验证：按下音量上键 → `key=1 down=1 gpio=0x0`，松手 → `key=1 down=0 gpio=0x1` 立即（无 `still down` / `forced` / 5 s 视频）；电源键息屏/亮屏、音量下键、截图组合正常；顺手测 Wi‑Fi。
+- 其它：notes 12-30 14:47 段已提交（commit 9484d5d1，之后 scripts commit d9edae53；build-m7c7.ps1 填实 id/size 本地未提交）。
 ## 最新（12-30 14:47）：**m7c6 崩溃根因已定位：0184 的 2 MB `ml_io_map` 挤爆 8 MB `io_submap` → 后续 1 MB `ml_io_map`（`kmem_alloc` NOFAIL|PAGEABLE|PERMANENT）panic @vm_kern.c:178；已写 0185 改成只映射两个 GPIO 通道窗口（2×64 KB，走 `ml_io_map_unmappable`=kernel_map），待提交/CI/m7c7 验证**
 - 证据（12-30 14:26 用户拍屏）：`panic(cpu 2 caller 0xfffffe000849cfd0): kmem_alloc(0xfffffe10021423c8, 1048576, 0x100021): failed with 3 @vm_kern.c:178`；0xfffffe000849cfd0 落 `___kmem_invalid_object_panic`；flags 0x100021=KMA_NOFAIL|KMA_PAGEABLE|KMA_PERMANENT 正合 osfmk/arm/io_map.c 的 `io_map(unmappable=false)` → `kmem_alloc(io_submap, size, …)`，io_submap=8 MB（启动日志 `io_submap : 0xfffffe40096c4000 - 0xfffffe4009ec4000 (8M)`）。0184 的 `keys_chn = ml_io_map(KEYS_CHN_PA, 0x200000)` 多占 2 MB，全内核 ml_io_map 累计已近 8 MB。
 - m7c6 日志（`logs\serial-root29w16.txt` 1918 行）到 `exec` 一排后戛然而止（最后 `SWEET AKS: duetexpertd …`），但此前 0184 生效：`SWEET KEYS: vin gpio: 0x41 was 0, wrote 1 (ok=1, status=0x1, owner=0), now 0x1`；`gpio init … vin=0x1 … rt=0x1`；W1→W3 全部 DONE。
