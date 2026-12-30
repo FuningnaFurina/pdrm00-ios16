@@ -1,0 +1,80 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -24,9 +24,11 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <vm/memory_types.h>		/* 0185: VM_WIMG_IO */
+ #include "sweet_spmi.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
+ 
+@@ -38,6 +40,7 @@
+ #define KEYS_NO_APID     0xffffu
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg, keys_chn;
++static uint16_t keys_chn_base, keys_chn_count;	/* 0185: channel windows actually mapped */
+ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID,
+     keys_gpio2_apid = KEYS_NO_APID;
+ static uint32_t keys_gpio_base, keys_gpio_key, keys_gpio2_key, keys_resin_key;
+@@ -121,11 +124,11 @@
+ 	 * only when apps (system 0) owns that channel — see apollo_battery.c
+ 	 * chg_write()/chg_find_channel() and pinctrl-spmi-gpio. */
+ 	uint32_t owner = keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u;
+-	if (!keys_chn || owner != 0u) {
++	if (!keys_chn || apid < keys_chn_base || apid >= keys_chn_base + keys_chn_count || owner != 0u) {
+ 		printf("SWEET KEYS: write %#x to apid %u refused: channel owner=%u\n", addr, apid, owner);
+ 		return false;
+ 	}
+-	vm_offset_t ch = keys_chn + 0x10000u * apid;
++	vm_offset_t ch = keys_chn + 0x10000u * (apid - keys_chn_base);
+ 	uint32_t cmd = ((uint32_t)(addr & 0xffu) << 4);	/* EXT_WRITEL, one byte */
+ 	sweet_spmi_bus_lock();
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+@@ -373,13 +376,9 @@
+ 	keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
+ 	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+ 	keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
+-	keys_chn = ml_io_map(KEYS_CHN_PA, 0x200000);	/* 0184: channels 0..31, 64 KB each */
+ 	if (!keys_core || !keys_cnfg || !keys_obs) {
+ 		printf("SWEET KEYS: MMIO mapping failed\n");
+ 		return;
+-	}
+-	if (!keys_chn) {
+-		printf("SWEET KEYS: the channel windows could not be mapped: writes will be refused\n");
+ 	}
+ 	keys_version = keys_rd(keys_core, 0);
+ 	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
+@@ -392,6 +391,28 @@
+ 	keys_pon_apid = keys_find_apid((uint16_t)pon_ppid, count);
+ 	keys_gpio_apid = gpio_ppid ? keys_find_apid((uint16_t)gpio_ppid, count) : KEYS_NO_APID;
+ 	keys_gpio2_apid = gpio2_ppid ? keys_find_apid((uint16_t)gpio2_ppid, count) : KEYS_NO_APID;
++	/* 0185: map only the channel windows that can be written: the two GPIOs' (2 x 64 KB),
++	 * from kernel_map.  0184 asked io_submap for all 32 channels (2 MB); io_submap is
++	 * 8 MB for the whole kernel, and the next 1 MB ml_io_map panicked in kmem_alloc. */
++	{
++		uint16_t lo = keys_gpio_apid, hi = keys_gpio2_apid, t;
++		if (lo == KEYS_NO_APID || (hi != KEYS_NO_APID && hi < lo)) {
++			t = lo; lo = hi; hi = t;
++		}
++		if (lo != KEYS_NO_APID) {
++			uint32_t n = (hi == KEYS_NO_APID ? lo : hi) - lo + 1u;
++			if (n > 4u) {
++				n = 4u;
++			}
++			keys_chn = ml_io_map_unmappable(KEYS_CHN_PA + 0x10000u * lo, 0x10000u * n, VM_WIMG_IO);
++			if (keys_chn) {
++				keys_chn_base = lo;
++				keys_chn_count = (uint16_t)n;
++			} else {
++				printf("SWEET KEYS: the channel windows could not be mapped: writes will be refused\n");
++			}
++		}
++	}
+ 	uint8_t pon = 0, gpio = 0, gpio2 = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 	bool gok = keys_read(keys_gpio_apid, keys_gpio_base + 0x10u, &gpio);
