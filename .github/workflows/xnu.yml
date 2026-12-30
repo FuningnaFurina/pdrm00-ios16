@@ -26,7 +26,7 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}-${{ inputs.runner || 'push' }}
   cancel-in-progress: true
 
 env:
@@ -57,6 +57,10 @@ jobs:
           # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+          # raw.githubusercontent.com intermittently fails to resolve on runners; dxb's
+          # release.json lookups use bare `curl -s` under errexit+pipefail (exit 6 kills it)
+          sed -i '' 's/curl -s /curl -sS --retry 6 --retry-all-errors --retry-delay 3 --connect-timeout 30 /g' dxb/build.sh
+          grep -c 'retry-all-errors' dxb/build.sh
           ls dxb/patches
 
       - name: Deps
@@ -129,5 +133,4 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
-
 
