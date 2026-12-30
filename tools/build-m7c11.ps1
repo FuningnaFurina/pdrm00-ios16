@@ -1,6 +1,6 @@
 # Build k66 (xnu + 0189: sweet_bt W1) and boot image m7c11.
 # Same boot args as m7c4: sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a
-# Downloads xnu-kernel artifact ART_ID_0189 (size ART_SIZE_0189) -> research\artifacts\k66\x, WSL mk-touch3.sh m7c11,
+# Downloads xnu-kernel artifact 18234087893 (size 71141298) -> research\artifacts\k66\x, WSL mk-touch3.sh m7c11,
 # Windows python make-r3-image.py -> port\pdrm00\shim\m2-m7c11.img.
 # Log: logs\build-m7c11.log
 $ErrorActionPreference = 'Stop'
@@ -9,7 +9,7 @@ Set-Location $root
 $log = 'logs\build-m7c11.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0189'; $size = 'ART_SIZE_0189'
+$art = '18234087893'; $size = '71141298'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k66'
 New-Item -ItemType Directory -Force $dest | Out-Null
