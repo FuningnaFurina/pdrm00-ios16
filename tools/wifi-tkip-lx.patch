@@ -1,0 +1,391 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -126,6 +126,7 @@
+ 	int last_error;
+ 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
+ 	unsigned long long joined_at;		/* nanoseconds */
++	unsigned group_cipher;			/* the group's cipher of the network joined: 4 CCMP, 2 TKIP (00-0f-ac-n) */
+ };
+ 
+ static struct lx_radio *the_radio;
+@@ -383,6 +384,24 @@
+ 	return (NULL);
+ }
+ 
++/*
++ * A frame's TID: the low bits of the QoS control field of a QoS data frame, IEEE80211_NUM_TIDS
++ * (16, net80211's IEEE80211_NONQOS_TID) for any other -- what net80211's ieee80211_gettid() and
++ * LinuxKPI's own answer. dp_rx.c asks it for the TKIP MIC header of a reassembled fragment.
++ *
++ * (Written with IEEE80211_NUM_TIDS because this tree's LinuxKPI headers do not bring in net80211's
++ * IEEE80211_NONQOS_TID, which the upstream commit names; the values are the same.)
++ */
++uint8_t
++linuxkpi_ieee80211_get_tid(struct ieee80211_hdr *hdr, bool nonqos_ok)
++{
++	(void)nonqos_ok;
++	if (!ieee80211_is_data_qos(hdr->frame_control)) {
++		return (IEEE80211_NUM_TIDS);
++	}
++	return (ieee80211_get_qos_ctl(hdr)[0] & IEEE80211_QOS_CTL_TID_MASK);
++}
++
+ /* ---- what the driver has the layer above do for it ------------------------------------------------- */
+ 
+ void
+@@ -903,6 +922,12 @@
+ 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+ 
+ 	radio->frames++;
++	if (status->flag & RX_FLAG_MMIC_ERROR) {	/* TKIP: the driver checked Michael and it did not match */
++		radio->others++;
++		lx_tell("lx: A FRAME FAILED TKIP'S MICHAEL CHECK: dropped\n");
++		dev_kfree_skb_any(skb);
++		return;
++	}
+ 	if (status->flag & RX_FLAG_8023) {
+ 		ethernet_received(radio, skb);
+ 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
+@@ -1328,8 +1353,9 @@
+ /*
+  * What kind of protection the access point offers (its RSN element: version, the group's
+  * cipher, the ciphers and the kinds of key management it takes, capabilities). NULL if we can
+- * join it -- CCMP, a passphrase's key (kind 2), management frames unprotected --, and
+- * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
++ * join it -- CCMP between us and it, CCMP or TKIP for the group, a passphrase's key (kind 2),
++ * management frames unprotected --, and *group_cipher is then what it ciphers frames to
++ * everybody with; else what stands in the way.
+  */
+ static const char *
+ protection(const struct lx_target *target, unsigned *group_cipher)
+@@ -1361,8 +1387,8 @@
+ 	for (; count != 0 && end - at >= 4; count--, at += 4) {
+ 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+ 	}
+-	if (*group_cipher != 4) {
+-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
++	if (*group_cipher != 4 && *group_cipher != 2) {
++		return ("it ciphers frames to everybody with neither CCMP nor TKIP");
+ 	}
+ 	if (!ccmp) {
+ 		return ("it does not offer CCMP");
+@@ -1376,24 +1402,38 @@
+ 	return (NULL);
+ }
+ 
+-/* A key for the driver to give the firmware: CCMP, for frames between us and the access point or for the group's. */
++/*
++ * A key for the driver to give the firmware, for frames between us and the access point or for
++ * the group's: CCMP (16 bytes), or TKIP (32: the key, then Michael's key of the access point's
++ * frames and that of ours -- mac80211's order is ours first, as wpa_supplicant hands it over).
++ */
+ static struct ieee80211_key_conf *
+-key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, int *error)
++key_set(struct lx_radio *radio, const uint8_t *key, unsigned cipher, unsigned index, bool pairwise, int *error)
+ {
+-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
++	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 32, GFP_KERNEL);
+ 
+ 	if (conf == NULL) {
+ 		*error = -ENOMEM;
+ 		return (NULL);
+ 	}
+-	conf->cipher = WLAN_CIPHER_SUITE_CCMP;
+ 	conf->keyidx = (uint8_t)index;
+-	conf->keylen = 16;
+-	conf->iv_len = 8;
+-	conf->icv_len = 8;
+ 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
+ 	conf->link_id = -1;
+-	memcpy(conf->key, key, 16);
++	if (cipher == 2) {
++		conf->cipher = WLAN_CIPHER_SUITE_TKIP;
++		conf->keylen = 32;
++		conf->iv_len = IEEE80211_TKIP_IV_LEN;
++		conf->icv_len = IEEE80211_TKIP_ICV_LEN;
++		memcpy(conf->key, key, 16);
++		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_TX_MIC_KEY, key + 24, 8);
++		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY, key + 16, 8);
++	} else {
++		conf->cipher = WLAN_CIPHER_SUITE_CCMP;
++		conf->keylen = 16;
++		conf->iv_len = 8;
++		conf->icv_len = 8;
++		memcpy(conf->key, key, 16);
++	}
+ 	mutex_lock(&radio->wiphy->mtx);
+ 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
+ 	mutex_unlock(&radio->wiphy->mtx);
+@@ -1407,7 +1447,7 @@
+ 		mutex_lock(&radio->wiphy->mtx);
+ 		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
+ 		mutex_unlock(&radio->wiphy->mtx);
+-		explicit_bzero((*conf)->key, 16);
++		explicit_bzero((*conf)->key, (*conf)->keylen);
+ 		kfree(*conf);
+ 		*conf = NULL;
+ 	}
+@@ -1422,7 +1462,11 @@
+ 	int error = 0;
+ 
+ 	radio->rekeys++;
+-	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
++	if (radio->wpa.group_length != (radio->group_cipher == 2 ? 32u : 16u)) {
++		lx_tell("lx: the group's new key is %u bytes, not its cipher's: it is not taken\n", radio->wpa.group_length);
++		return;
++	}
++	radio->group_key = key_set(radio, radio->wpa.group, radio->group_cipher, radio->wpa.group_index, false, &error);
+ 	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
+ 	key_drop(radio, &old, false);
+ }
+@@ -1641,11 +1685,13 @@
+ 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
+ 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
+ 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
+-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? "WPA2 with a "
+-	    "passphrase and CCMP: it can be joined" : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
++	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? group_cipher == 2 ?
++	    "WPA2 with a passphrase, CCMP, TKIP to everybody: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined" :
++	    "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+ 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
+ 		return (ENOTSUP);
+ 	}
++	radio->group_cipher = group_cipher;
+ 
+ 	/* the key of the name and the passphrase, and what the handshake needs besides */
+ 	began = lx_os_nanoseconds();
+@@ -1806,15 +1852,25 @@
+ 		error = EAUTH;
+ 		goto out;
+ 	}
++	if (radio->wpa.group_length != (radio->group_cipher == 2 ? 32u : 16u)) {
++		lx_tell("lx: THE GROUP'S KEY IS %u BYTES, not the %u of its cipher\n", radio->wpa.group_length,
++		    radio->group_cipher == 2 ? 32 : 16);
++		error = EAUTH;
++		goto out;
++	}
+ 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
+-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
++	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 4, 0, true, &ret);
+ 	if (ret == 0) {
+-		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
++		radio->group_key = key_set(radio, radio->wpa.group, radio->group_cipher, radio->wpa.group_index, false, &ret);
+ 	}
+ 	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
+ 	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
+ 	    radio->wpa.group_length, ret);
+-	if (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {
++	if (ret != 0) {
++		error = -ret;
++		goto out;
++	}
++	if ((ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {
+ 		error = -ret;
+ 		goto out;
+ 	}
+--- a/wifi/lx/src/lx_wpa.c
++++ b/wifi/lx/src/lx_wpa.c
+@@ -138,6 +138,65 @@
+ 	memset(inner, 0, sizeof(inner));
+ }
+ 
++/* ---- Michael (TKIP) ------------------------------------------------------------------------------------- */
++
++#define ROL32(x, n)	((x) << (n) | (x) >> (32 - (n)))
++
++static void
++michael_block(struct lx_michael *m, unsigned int word)
++{
++	unsigned int l = m->l ^ word, r = m->r;
++
++	r ^= ROL32(l, 17);
++	l += r;
++	r ^= (l & 0xff00ff00u) >> 8 | (l & 0x00ff00ffu) << 8;
++	l += r;
++	r ^= ROL32(l, 3);
++	l += r;
++	r ^= ROL32(l, 30);			/* (a rotation right by 2) */
++	l += r;
++	m->l = l;
++	m->r = r;
++}
++
++void
++lx_wpa_michael_begin(struct lx_michael *m, const unsigned char key[8])
++{
++	m->l = (unsigned int)key[0] | (unsigned int)key[1] << 8 | (unsigned int)key[2] << 16 | (unsigned int)key[3] << 24;
++	m->r = (unsigned int)key[4] | (unsigned int)key[5] << 8 | (unsigned int)key[6] << 16 | (unsigned int)key[7] << 24;
++	m->pending_length = 0;
++}
++
++void
++lx_wpa_michael_more(struct lx_michael *m, const unsigned char *data, unsigned length)
++{
++	for (unsigned i = 0; i < length; i++) {
++		m->pending[m->pending_length++] = data[i];
++		if (m->pending_length == 4) {
++			michael_block(m, (unsigned int)m->pending[0] | (unsigned int)m->pending[1] << 8 |
++			    (unsigned int)m->pending[2] << 16 | (unsigned int)m->pending[3] << 24);
++			m->pending_length = 0;
++		}
++	}
++}
++
++/* the message's end: 0x5a, then zeros up to a whole word and one more word of them */
++void
++lx_wpa_michael_end(struct lx_michael *m, unsigned char mic[8])
++{
++	unsigned int last = 0x5au << (8 * m->pending_length);
++
++	for (unsigned i = 0; i < m->pending_length; i++) {
++		last |= (unsigned int)m->pending[i] << (8 * i);
++	}
++	michael_block(m, last);
++	michael_block(m, 0);
++	for (unsigned i = 0; i < 4; i++) {
++		mic[i] = (unsigned char)(m->l >> (8 * i));
++		mic[4 + i] = (unsigned char)(m->r >> (8 * i));
++	}
++}
++
+ /* ---- the key of a name and a passphrase -------------------------------------------------------- */
+ 
+ /* PBKDF2 with HMAC-SHA1, 4096 rounds, 32 bytes: two blocks of 20, of the second the first 12. */
+--- a/wifi/lx/src/lx_wpa.h
++++ b/wifi/lx/src/lx_wpa.h
+@@ -46,4 +46,18 @@
+ int lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply,
+     unsigned *reply_length, const char **why);
+ 
++/*
++ * Michael, TKIP's message integrity check (IEEE 802.11-2020, 12.5.2.3): over a frame's header and
++ * body, with the 8-byte key that comes with the TKIP key. ath11k checks the group's frames with
++ * it (crypto/hash.h: "michael_mic").
++ */
++struct lx_michael {
++	unsigned int l, r;
++	unsigned char pending[4];
++	unsigned pending_length;
++};
++void lx_wpa_michael_begin(struct lx_michael *m, const unsigned char key[8]);
++void lx_wpa_michael_more(struct lx_michael *m, const unsigned char *data, unsigned length);
++void lx_wpa_michael_end(struct lx_michael *m, unsigned char mic[8]);
++
+ #endif
+--- a/wifi/lx/src/lx_base.c
++++ b/wifi/lx/src/lx_base.c
+@@ -39,6 +39,7 @@
+ #include <linux/timer.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
++#include <crypto/hash.h>
+ 
+ #include <lx_os.h>
+ #include "lx.h"
+@@ -1233,3 +1234,61 @@
+ 	begun = true;
+ 	return (lx_os_thread("wifi-ticks", ticker, NULL));
+ }
++
++/* ---- crypto/hash.h: Michael, for ath11k's check of TKIP frames -------------------------------------- */
++
++struct crypto_shash *
++crypto_alloc_shash(const char *name, int type, int mask)
++{
++	struct crypto_shash *tfm;
++
++	if (strcmp(name, "michael_mic") != 0) {
++		return (ERR_PTR(-ENOENT));
++	}
++	tfm = kzalloc(sizeof(*tfm), GFP_KERNEL);
++	return (tfm != NULL ? tfm : ERR_PTR(-ENOMEM));
++}
++
++void
++crypto_free_shash(struct crypto_shash *tfm)
++{
++	if (!IS_ERR_OR_NULL(tfm)) {
++		explicit_bzero(tfm, sizeof(*tfm));
++		kfree(tfm);
++	}
++}
++
++int
++crypto_shash_setkey(struct crypto_shash *tfm, const uint8_t *key, size_t length)
++{
++	if (length != 8) {
++		return (-EINVAL);
++	}
++	memcpy(tfm->key, key, 8);
++	tfm->keyed = true;
++	return (0);
++}
++
++int
++crypto_shash_init(struct shash_desc *desc)
++{
++	if (desc->tfm == NULL || !desc->tfm->keyed) {
++		return (-ENOKEY);
++	}
++	lx_wpa_michael_begin(&desc->state, desc->tfm->key);
++	return (0);
++}
++
++int
++crypto_shash_update(struct shash_desc *desc, const uint8_t *data, size_t length)
++{
++	lx_wpa_michael_more(&desc->state, data, (unsigned)length);
++	return (0);
++}
++
++int
++crypto_shash_final(struct shash_desc *desc, uint8_t *out)
++{
++	lx_wpa_michael_end(&desc->state, out);
++	return (0);
++}
+--- /dev/null
++++ b/wifi/lx/include/crypto/hash.h
+@@ -0,0 +1,42 @@
++/*
++ * Ours, in place of LinuxKPI's crypto/hash.h, which has the names and nothing behind them: the
++ * one keyed hash ath11k asks for, "michael_mic" (TKIP's check, wifi/lx/src/lx_wpa.c), for the
++ * frames of a TKIP group that the radio leaves to its driver to check (dp_rx.c:
++ * ath11k_dp_rx_h_verify_tkip_mic()). Any other name: -ENOENT, as Linux says of an algorithm it has not.
++ */
++#ifndef _LINUXKPI_CRYPTO_HASH_H
++#define _LINUXKPI_CRYPTO_HASH_H
++
++#include <linux/kernel.h>
++#include <linux/err.h>
++
++#include "../../src/lx_wpa.h"
++
++struct crypto_shash {
++	unsigned char key[8];
++	bool keyed;
++};
++
++struct shash_desc {
++	struct crypto_shash *tfm;
++	struct lx_michael state;
++};
++
++struct crypto_shash *crypto_alloc_shash(const char *name, int type, int mask);
++void crypto_free_shash(struct crypto_shash *tfm);
++int crypto_shash_setkey(struct crypto_shash *tfm, const uint8_t *key, size_t length);
++int crypto_shash_init(struct shash_desc *desc);
++int crypto_shash_update(struct shash_desc *desc, const uint8_t *data, size_t length);
++int crypto_shash_final(struct shash_desc *desc, uint8_t *out);
++
++static inline void
++shash_desc_zero(struct shash_desc *desc)
++{
++	explicit_bzero(desc, sizeof(*desc));
++}
++
++#define SHASH_DESC_ON_STACK(desc, tfm)		\
++	struct shash_desc ___##desc##_desc;	\
++	struct shash_desc *desc = &___##desc##_desc
++
++#endif
