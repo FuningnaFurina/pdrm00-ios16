@@ -1,6 +1,6 @@
 # Build k65 (xnu + 0188: apple80211 TKIP/Michael caps + elements whole-prefix fill) and boot image m7c10.
 # Same boot args as m7c4: sweetusb=3 sweetadsp=1 sweet_sound=4 sweet_mic=4 sweet_mic_path=0 sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a
-# Downloads xnu-kernel artifact ART_ID_0188 (size ART_SIZE_0188) -> research\artifacts\k65\x, WSL mk-touch3.sh m7c10,
+# Downloads xnu-kernel artifact 18230153885 (size 70788956) -> research\artifacts\k65\x, WSL mk-touch3.sh m7c10,
 # Windows python make-r3-image.py -> port\pdrm00\shim\m2-m7c10.img.
 # Log: logs\build-m7c10.log
 $ErrorActionPreference = 'Stop'
@@ -9,7 +9,7 @@ Set-Location $root
 $log = 'logs\build-m7c10.log'
 function Say($m) { $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; $line | Tee-Object -FilePath $log -Append }
 if (Test-Path $log) { Remove-Item $log }
-$art = 'ART_ID_0188'; $size = 'ART_SIZE_0188'
+$art = '18230153885'; $size = '70788956'
 Say "artifact=$art size=$size"
 $dest = Join-Path $root 'research\artifacts\k65'
 New-Item -ItemType Directory -Force $dest | Out-Null
