@@ -1,4 +1,10 @@
-# 下一次开工（刷新于 2026-12-30 15:27）
+# 下一次开工（刷新于 2026-12-30 15:38）
+## 最新（12-30 15:38）：**发现 apple80211 请求日志有 800 条上限**（`if (said < 800) said++`）→ 日志里「没有 set 20 (JOIN)」可能只是被截断；已出 0186 加无条件 JOIN 记录（ioctl 层）+ 越过 200 上限的 join/link 事件记录，等 CI 出 m7c8 验证
+- 用户回答（m35306）：点网络名有密码框；输完点「加入」**立刻**显示 unable to join，无加载过程。
+- 明细：root29w17 日志 wifid 的 apple80211 行止于 L7059（约 800 条后不再打）；仅 `gets 12/51…` 等前 800 条可见，无 join 记录不能作准。结构体 apple80211_assoc=592 B（key@0x48，CIPHER_PMK 6 / CIPHER_PASSPHRASE 10）；set_join 的 EINVAL 分支：req_len<offsetof(rest)=0x88、ssid 0/>32、或 key 不是 0（OPEN）/passphrase 8..63/PMK 32；成功后 `hakios_sta_ask_join` 入队返回 0，结果走 event JOIN_DONE（`join_result` 1/2/9/21）。
+- 0186-sweet-apple80211-join-log.patch（1,263 B，sha256 0ea90447…dd61e）：① ioctl 里 req_type==20 无条件 printf（`sets 20 (JOIN) …, value, len, (a join: …) : answered/REFUSED/error N`）；② hakios_apple80211_event 加 `if (event==JOIN_DONE||LINK) printf("apple80211: the station says, past the 200: …")`。dryrun（对 pre-0186 源）通过；w3 源树已应用。
+- 待办：等 CI → 取 artifact → 按 build-m7c7.ps1 模板出 build-m7c8.ps1 + round29w18.ps1（仍带 0185 之前的参数：sweet_wifi=6 wifi_bdf_phone=1 wifi_station=1 wifi_mac=00:03:7f:12:bb:9a + keys 0185）→ 请用户进 TWRP → 用户再试连一次 WPA2 → 看 `JOIN`/`join is over` 行判定：若完全无 20 → framework/wifid 未发（多半 get 12 CARD_CAPABILITIES 的 13 字节位不对，注释里就写着读错会 "Unable to join"），若 20 返回 EINVAL/其他 → 按字段修。
+- 手机现跑 m7c7（root30 盘），root29w17 采集到 ~15:45（job pwsh-5244789d237642c9）；当前无 CI 任务。
 ## 最新（12-30 15:27）：**m7c7 用户实测：音量上键 ✅（4 次按下/松手各 6~7 行即 up，无 still down/强制释放），电源键 ✅；Wi‑Fi 扫描列表已出现（`lx: THE SCAN HEARD 19 NETWORKS`，wifid gets 11 SCAN_RESULT answered）但仍连不上，日志里从无 `set 20 (JOIN)` 请求（只有 10/22 与 383/51/422 被拒）→ 加入请求未到内核，问题在 wifid/上层**
 - 截图：用户按的是 电源+音量下（我之前说错组合）。日志显示两组 0x30/0xea 同时 down/up 均正常送达 HID（L4567-4582、L4677-4692、L4779-4794、L6851-6866）；iOS 16 全面屏截图组合应为 **电源+音量上**，等用户实测。
 - 音量上键日志（root29w17）：L4295/4301、L4376/4382、L4456/4463、L4466/4472 均 `key=1 down=1 gpio=0` → 6 行内 `down=0 gpio=0x1`；全日志 `still down|forced|held low|released after` 计数 0。VIN 修复（0183→0184）生效。

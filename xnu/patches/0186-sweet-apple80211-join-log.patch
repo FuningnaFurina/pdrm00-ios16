@@ -1,0 +1,28 @@
+--- a/bsd/dev/hakios.apple80211.c
++++ b/bsd/dev/hakios.apple80211.c
+@@ -624,6 +624,11 @@
+ 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
+ 		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
+ 	}
++	/* (what became of a join, and every change of the link, must be said: the 200 above are soon spent on scans) */
++	if (event == HAKIOS_STA_JOIN_DONE || event == HAKIOS_STA_LINK) {
++		printf("apple80211: the station says, past the 200: %s, %d\n",
++		    event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
++	}
+ 	switch (event) {
+ 	case HAKIOS_STA_POWER:
+ 		post(EVENT_POWER_CHANGED, NULL, 0);
+@@ -735,5 +740,13 @@
+ 			printf("error %d\n", error);
+ 		}
+ 	}
++	/* (a join must be seen even after the 800 requests above were said; only lengths and kinds are said) */
++	if (request->req_type == 20) {
++		printf("apple80211: %s 20 (JOIN) %s, value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_val,
++		    request->req_len, what, error == 0 ? "answered\n" : error == EOPNOTSUPP ? "REFUSED (not built)\n" : "");
++		if (error != 0 && error != EOPNOTSUPP) {
++			printf("error %d\n", error);
++		}
++	}
+ 	return error;
+ }
