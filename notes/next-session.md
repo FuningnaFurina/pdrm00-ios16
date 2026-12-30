@@ -1,4 +1,13 @@
-# 下一次开工（刷新于 2026-12-30 16:14）
+# 下一次开工（刷新于 2026-12-30 16:55）
+## 最新（12-30 16:55）：**0187 CI 成功（attempt 2）→ m7c9 已构建（k64，含 0187）；round29w19.ps1 就绪，等用户进 TWRP 测一次「点带密码网络」看 800 条后的 sets/get 流**
+- CI run 52709917100：attempt 1 被 runner starved 取消（16:30），watcher 自动 rerun，attempt 2 SUCCESS（16:51）：artifact 18224889571 xnu-kernel 70,790,499 B；18225878530 xnu-buildtree 27,310,904 B。
+- build-m7c9.ps1 填好 artifact（18224889571 / 70790499）；构建结果：kernel 27,638,224 B sha256 b49d116b6d0d97fd92b7d90fcc7bb0f1c2b3e23d1b3089c65b027c1a2b87103f md5 D45F422A4A676EE6B4A9310AB9E4CE7A；payload-m7c9.bin 27,065,984 B；m2-m7c9.img 99,789,248 B md5 973E019F7B2BD9C52698CA203E1801BA（16:54:20）。
+- round29w19.ps1 与 build-m7c9.ps1 已就绪（待与 notes 一起 commit）。0187 验证点：点 CMCC-zNP4 输密码点「加入」后日志里 `sets 20 (JOIN)` 是否出现、或哪种 get/set 被 REFUSED/异常后 wifid 停止（0331? 383/51/96/97/12/19/21 等）。如果 wifid 仍不发 JOIN，就看 800 条之后它到底调了哪些别的命令（0187 会打印所有 set 与非 11/103/254/27 的 get）。
+- 当前手机：用户说“我接下来有事”，可能仍运行 m7c8（root30 盘，无 TWRP）；要测需用户回来进 TWRP。
+## 12-30 16:42：启动 6 个前瞻研究子代理
+- bt-plan（notes/M11-bt-plan.md）、gpu-plan（M12-gpu-plan.md）、cam-plan（M13-camera-plan.md）、sensor-plan（M14-sensors-haptic-plan.md）、delivery-plan（M15-delivery-plan.md）、wifi-join（M10-wifi-join-userspace.md）——前 3 个因 429 RATE_LIMIT 失败（gpu-plan/delivery-plan/wifi-join），delivery-plan 已重发为 delivery-plan2；其余三个（bt/cam/sensor）在跑。完成后需把各 notes 文件纳入仓库（gh-commit-files.ps1）并在本文件记录摘要。
+- goal 已建：goal-3e2bb57f-aeb3-40f7-a46f-a0553d294bb2（用户 16:40 “我接下来有事，你通过子代理等所有可用合理方法对其余项目进行前瞻性研究，不说停不要停”）。
+
 ## 最新（12-30 16:14）：**16:11 复查仍只有开放网络那条 JOIN（L6194）→ 带密码网络的 JOIN 在 wifid 那里可能就没发下来；已写 0187（800 条上限之后仍打印 set 与非常见 get）**
 - 0187-sweet-apple80211-log-after-cap.patch（771 B）：在 ioctl 的“无条件 JOIN 打印”块之后加 `if (!(said < 800) && (is_set || (request->req_type != 11 && != 103 && != 254 && != 27)))` 打印 `apple80211: %s %s %d (%s) ...`（含 get 12/51/19/16/383 与所有 set 10/20/22…）。生成脚本 .tmp/mk0187.py（第一次插错位置到 JOIN if 内部，已用 mk0187b.py 改正并重生成）；w3 源树已应用（备份 /root/work/w3/orig-0187/hakios.apple80211.c）；已 commit（见 git log/HISTORY）并起 watcher。待办：CI 成功后出 build-m7c9.ps1（k64）+ round29w19.ps1 → 用户进 TWRP 测：进设置 Wi-Fi 点带密码网络输密码点加入，看 800 条后 sets/get 流。
 - 注意：0187 之后 flush 上限 800 条依旧（前 800 条把扫描/列表刷满）；本补丁只负责“之后”的诊断打印（sets 全部 + 非 11/103/254/27 的 gets）。
