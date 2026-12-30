@@ -1,4 +1,9 @@
-# 下一次开工（刷新于 2026-12-30 18:17）
+# 下一次开工（刷新于 2026-12-30 18:31）
+## 最新（12-30 18:31）：**BT W1 已转正式补丁 0189（`xnu/patches/0189-sweet-bt-w1.patch`，1,342,800 B）并提交；patch -p1/git apply --check 均通过；待 CI；m7c10 仍等用户回来进 TWRP 测试**
+- 在 0188 之后的 `/root/work/w3/xnu` 上应用 `.tmp/bt-w1-draft/w1-preview.diff`（备份 `/root/work/w3/orig-0189/`：files、sweet_rpmh.c、sweet_ufs.c），生成规范补丁：`diff --git` ×6、3 个新文件（`bsd/dev/sweet_bt.c` 34,650 B、`sweet_bt.h` 3,995 B、`sweet_bt_fw_data.h` 1,284,575 B）、改 `bsd/conf/files`（+1 行，`sweet_wifi.c` 后加 `sweet_bt.c standard`）、`bsd/dev/sweet_rpmh.c`（+70 行，`rh_lookup` 重复地址放宽 + `sweet_rpmh_bt_power()` 四路：smpa6 950 / smpa5 1900 / smpc8 1350 / ldoa16 3025）、`bsd/dev/sweet_ufs.c`（+6 行，`sweet_wifi_init()` 后 `sweet_bt_init()`）；sha256 `1f2bb8bdeccb067be74125c84dc9b27be0cba3bdd08dd1710388beddb2f634e4`。
+- 验证：`/root/work/w3/pchk0189`（预态副本：orig 3 文件）`patch -p1 --forward` rc=0，6 文件与 w3 树逐字节相等；`git apply --check` OK。
+- 内容说明见 notes/M11-bt-w1-draft.md 与 `.tmp/bt-w1-draft/README.md`。不传 `sweetbt=` 即零副作用；测试用 `sweetbt=5`（可先 `sweetbt=4` 只上电+ROM），`sweetbtdelay=10`、`sweetbtswctrl=1` 可选；`sweetbtlog` 源码未解析。
+- 下一步：CI 成功 → 出 `tools\build-m7c11.ps1`（k66，extra 末尾加 `sweetbt=5`）与 `tools\round29w21.ps1` 备用（先别动手机；m7c10 的 WiFi join 测试优先）。
 ## 最新（12-30 18:17）：**0188 CI 成功（run 52724888259，attempt 2）→ m7c10 已构建（k65，含 0187 诊断 + 0188 TKIP caps/elements）；round29w20.ps1 就绪，等用户进 TWRP 测「点带密码网络 + 加入」**
 - CI run 52724888259（head a32e6708）：attempt 1 queued 被 starve 取消，watcher 自动 rerun，attempt 2 SUCCESS 18:12:48；artifact 18230153885 xnu-kernel 70,788,956 B；18230907612 xnu-buildtree 27,311,072 B。
 - m7c10（build-m7c10.ps1，k65，artifact 18230153885/70788956）：kernel 27,638,224 B sha256 ca6b3b9dbba495fc44678e64abba2b5676f1ad26cc0af7fd4e6928b008224674 md5 6DF2BBBE1DA3E8236ECD2E6D1056499F；payload-m7c10.bin 27,065,984 B；m2-m7c10.img 99,789,248 B md5 BA0896612E235378EEDFEAF9F2219F9A（18:16:38）。
