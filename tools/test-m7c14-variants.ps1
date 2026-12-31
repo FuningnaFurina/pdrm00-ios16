@@ -7,9 +7,12 @@ param(
     [int]$WaitTwrpMin = 720,
     [int]$CaptureWaitSecs = 40,
     [int]$CaptureMaxSecs = 75,
-    [string[]]$Skip = @()
+    [string[]]$Skip = @(),
+    [string]$SkipCsv = ''
 )
 $ErrorActionPreference = 'Continue'
+if ($SkipCsv) { $Skip = @($SkipCsv -split ',') }
+$Skip = @($Skip | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
@@ -35,6 +38,8 @@ $tests = [ordered]@{
     m7c14 = 'port\pdrm00\shim\m2-m7c14.img'
     va    = 'port\pdrm00\shim\m2-va.img'
     vb    = 'port\pdrm00\shim\m2-vb.img'
+    ve    = 'port\pdrm00\shim\m2-ve.img'
+    vf    = 'port\pdrm00\shim\m2-vf.img'
     vc    = 'port\pdrm00\shim\m2-vc.img'
     vd    = 'port\pdrm00\shim\m2-vd.img'
 }
