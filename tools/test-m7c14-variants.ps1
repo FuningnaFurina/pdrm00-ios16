@@ -1,4 +1,4 @@
-# test-m7c14-variants.ps1 -- when the phone enters TWRP, boot the k69 variant images one by one
+﻿# test-m7c14-variants.ps1 -- when the phone enters TWRP, boot the k69 variant images one by one
 # (m7c14 reproduce, then va/vb/vc/vd), pre-arming fast-serial-capture before each fastboot boot.
 # A crashing variant returns to TWRP automatically, so the next one can run unattended.
 # Stops at the first variant that reaches W3 DONE (kernel boot works) -- then the phone sits in iOS.
@@ -42,6 +42,7 @@ $tests = [ordered]@{
     vf    = 'port\pdrm00\shim\m2-vf.img'
     vc    = 'port\pdrm00\shim\m2-vc.img'
     vd    = 'port\pdrm00\shim\m2-vd.img'
+    vg    = 'port\pdrm00\shim\m2-vg.img'
 }
 Say ("waiting for TWRP (up to $WaitTwrpMin min)...")
 if (-not (Wait-Twrp ($WaitTwrpMin * 60))) { Say 'TIMEOUT waiting for TWRP'; exit 2 }
