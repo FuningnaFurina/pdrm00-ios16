@@ -1,0 +1,2611 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 93e6b57..7e48deb 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -130,6 +130,7 @@ bsd/dev/sweet_sound.c			standard
+ bsd/dev/sweet_speaker.c			standard
+ bsd/dev/sweet_mic.c			standard
+ bsd/dev/sweet_haptic.c			standard
++bsd/dev/sweet_cam.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+new file mode 100644
+index 0000000..177d991
+--- /dev/null
++++ b/bsd/dev/sweet_cam.c
+@@ -0,0 +1,2570 @@
++/*
++ * sweet_cam.c -- C1 camera identification pass for HakiOS on OPPO Reno5 Pro+ (PDRM00, SM8250 kona).
++ *
++ * Design: notes/M13-camera-c1-plan.md (authoritative).  This file is the whole C1 driver: no /dev node, no
++ * HAL, no frames.  It is driven only by boot arguments and logs with the "SWEET CAM:" prefix; with no
++ * sweetcam= argument (or sweetcam=0) sweet_cam_init() returns before printing, mapping or touching anything.
++ *
++ * Modes:
++ *   sweetcam=1  look   read-only MMIO dump: GCC/camcc registers, the five MCLK groups and the 22 camera pins.
++ *   sweetcam=2  probe  read-only bit-bang: PM8008 REVID / chip enable / LDO1..7 VSET, MODE, ENABLE, STATUS1,
++ *                      then one current-state ID attempt per slot on its nominal CCI bus.  No PMIC write,
++ *                      no clock/reset change; pins are saved before and restored afterwards.
++ *   sweetcam=3  ID run power each slot in turn and read its sensor ID, then power it down and restore pins.
++ *                      Requires sweetcam_pmic=1: without it the run is refused before any map or write.
++ *
++ * The only PM8008 writes are (a) 0x08:0x0950 (MISC_CHIP_ENABLE bit 0) and (b) 0x09: 0x4000+0x100*(n-1) plus
++ * {0x40 VSET_LB, 0x41 VSET_UB, 0x45 MODE_CTL1, 0x46 ENABLE}, n = 1..7; see cam_pm_reg_writable().  Every
++ * write goes through pm_write_reg(), which refuses unless cam_mode == 3 && cam_pmic == 1 and the address is
++ * in that whitelist, and reads the byte back.  The only RPMh votes are ldoa15=1800 (T1), ldoc9=2800 (slot 0
++ * VAF, T2) and ldoc5=2800 (slot 3 VAF, T2) through the existing sweet_rpmh_vreg_enable().
++ *
++ * Every bit-banged I2C read or write (PM8008 or sensor) carries one 30 ms absolute-time deadline covering
++ * START..STOP and recovery; hitting it returns -ETIMEDOUT instead of trusting only the per-SCL poll bound.
++ * Mode 3 teardown clears an LDO's enabled_by_us flag only after a fresh ENABLE readback proves bit 7 is 0, and
++ * restores MISC_CHIP_ENABLE bit 0 only after a readback proves it; anything still owned after the slot loop is
++ * retried by a final LDO sweep and reported as teardown incomplete if it cannot be confirmed off.
++ *
++ * References used: sweet_haptic.c (TLMM mapping, bit-bang I2C, boot-arg parsing, thread + log style),
++ * redwood hk_camera.c (PM8008 register model and LDO sequence), instantnoodle_camera.c (camera AHB / GDSC /
++ * MCLK RCG sequence), plus pinctrl-sm8250.c, camcc-sm8250.c and device-report/fdt.dts for pins, tiles and
++ * offsets.  The tables below are the plan's appendix A; do not "fix" them without re-checking that evidence.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++/* osfmk/arm/machine_routines.h is not exported to the BSD layer (same as sweet_haptic.c). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* kern/thread.h on this tree does not declare thread_terminate(). */
++extern kern_return_t thread_terminate(thread_t thread);
++/* bsd/dev/sweet_rpmh.c: ACTIVE vote for a PMIC5 LDO resource at mv millivolts.  Returns 0 on success. */
++extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++
++/* ---- physical addresses and register offsets (plan appendix A) --------------------------------------------- */
++
++#define CAM_TLMM_NORTH_PHYS     0x0f900000u     /* TLMM north: 0x0f900000 + pin * 0x1000, cfg @ +0, io @ +4 */
++#define CAM_TLMM_SOUTH_PHYS     0x0f500000u     /* TLMM south */
++#define CAM_TLMM_TILE_SIZE      0x100000u       /* one 1 MB mapping covers pins 0..255 of a tile */
++#define CAM_CC_PHYS             0x0ad00000u
++#define CAM_CC_SIZE             0x10000u
++#define CAM_GCC_AHB_PHYS        0x0010b000u     /* page holding GCC_CAMERA_AHB_CBCR (0xb008) */
++#define CAM_GCC_AHB_SIZE        0x1000u
++#define CAM_GCC_AHB_CBCR_OFF    0x8u
++
++#define CAM_CC_GDSC_CBCR        0xc16cu         /* [0] enable, [31] off */
++#define CAM_CC_TITAN_GDSCR      0xc144u         /* [0] collapse, [31] on */
++#define CAM_CC_TITAN_GDSC_CFG   0xc148u         /* [16] powered up complete */
++#define CAM_CC_MCLK_CMD_OFF     0x0u            /* RCG cmd: [0] update, [31] root off */
++#define CAM_CC_MCLK_CFG_OFF     0x4u            /* [4:0] divider (2n-1), [10:8] source (0 = crystal) */
++#define CAM_CC_MCLK_M_OFF       0x8u
++#define CAM_CC_MCLK_N_OFF       0xcu
++#define CAM_CC_MCLK_D_OFF       0x10u
++
++#define CAM_CBCR_OFF            (1u << 31)
++#define CAM_CBCR_EN             (1u << 0)
++#define CAM_GDSC_COLLAPSE       1u
++#define CAM_GDSC_ON             (1u << 31)
++#define CAM_GDSC_UP_COMPLETE    (1u << 16)
++#define CAM_CMD_UPDATE          1u
++
++/* PM8008: chip at 0x08, regulator block at 0x09 (both 7-bit addresses; register addresses are 2 bytes, MSB first). */
++#define PM8008_CHIP_ADDR        0x08u
++#define PM8008_LDO_ADDR         0x09u
++#define PM8008_REVID            0x0100u         /* 4 bytes on the chip address */
++#define PM8008_CHIP_ENABLE      0x0950u         /* bit 0 = MISC_CHIP_ENABLE */
++#define PM8008_LDO_BASE(n)      (0x4000u + 0x100u * ((n) - 1u))         /* n = 1..7; l6 = 0x4500, l7 = 0x4600 */
++#define PM8008_LDO_STATUS1      0x08u           /* [7] ready, [5] over-current, [1:0] mode */
++#define PM8008_LDO_VSET_LB      0x40u           /* set point in mV, low byte */
++#define PM8008_LDO_VSET_UB      0x41u           /* set point in mV, high byte */
++#define PM8008_LDO_MODE_CTL1    0x45u           /* [2:0] 7 = normal, 4 = low power */
++#define PM8008_LDO_ENABLE       0x46u           /* [7] enable */
++#define PM8008_LDO_EN_BIT       0x80u
++#define PM8008_LDO_READY        0x80u
++#define PM8008_LDO_OCP          0x20u
++
++/* Pins that are not in a per-slot table (plan section 1.5).  Every one is checked against cam_pin_tile(). */
++#define CAM_PIN_PM_EN           112u            /* PM8008 EN, originally pm8008_active: gpio/pull-up/out-high/2 mA */
++#define CAM_PIN_PM_SDA          115u            /* PM8008 I2C SDA (qupv3_se2 / qup2 on the board) */
++#define CAM_PIN_PM_SCL          116u
++#define CAM_PIN_DVIG0           125u            /* DVIG0 1.1 V enable, originally cam_sensor_vana1_default */
++
++#define CAM_I2C_US              4u              /* half bit cell, ~100 kHz like sweet_haptic.c */
++#define CAM_I2C_SCL_POLLS       25000u          /* 25 ms clock-stretch / stuck-low timeout, 1 us polls */
++#define CAM_I2C_TOTAL_US        30000u          /* whole read/write transaction incl. STOP/recover: <= 30 ms */
++#define CAM_IO_TRIES            4u              /* redwood PM8008_GOES: up to 4 tries, 1 ms apart */
++#define CAM_TRIES               4u              /* sensor probe tries, 1 ms apart */
++#define CAM_LDO_SWEEP_TRIES     3u              /* final teardown passes for rails still marked enabled_by_us */
++
++#define CAM_PULL_NONE           0u
++#define CAM_PULL_DOWN           1u
++#define CAM_PULL_KEEPER         2u
++#define CAM_PULL_UP             3u
++
++#define CAM_GPIO_FN              0u
++#define CAM_CAM_MCLK_FN          1u
++
++/* ---- types and tables --------------------------------------------------------------------------------------- */
++
++struct cam_i2c_io {
++	unsigned sda;                           /* TLMM pin used as open-drain SDA: low = output 0, released = input pull-up */
++	unsigned scl;
++};
++
++struct cam_mclk {
++	uint32_t rcg;                           /* camcc offset of MCLK<n>_CMD_RCGR */
++	uint32_t cbcr;                          /* camcc offset of MCLK<n> branch CBCR */
++	unsigned pin;                           /* TLMM cam_mclk pin */
++};
++
++struct cam_slot {
++	const char *name;                       /* role in the plan ("front", ...) */
++	uint8_t addr;                           /* 7-bit I2C address */
++	uint8_t bus_primary;                    /* CCI bus group 0..3, from the sensor's own qcom,cci-master */
++	uint8_t mclk_idx;                       /* 0..4 -> cam_mclks[] (s3 -> MCLK4, s4 -> MCLK3) */
++	uint16_t reset_pin;                     /* TLMM pin, high = out of reset */
++	uint8_t ldo_num[3];                     /* PM8008 LDOs: VANA, VDIG (0 = none), CUSTOM1 (0 = none) */
++	uint16_t ldo_mv[3];
++	boolean_t need_dvig;                    /* 1 = drive gpio125 (DVIG0 1.1 V) */
++	uint8_t phy;                            /* CSIPHY number, log only */
++	uint8_t vaf;                            /* T2 extra RPMh rail: 0 none, 1 ldoc9 (slot 0), 2 ldoc5 (slot 3) */
++};
++
++#define CAM_VAF_NONE            0u
++#define CAM_VAF_LDOC9           1u
++#define CAM_VAF_LDOC5           2u
++
++static const struct cam_mclk cam_mclks[5] = {
++	{ 0x5000u, 0x5018u, 94u },              /* MCLK0 -> slot 0 */
++	{ 0x501cu, 0x5034u, 95u },              /* MCLK1 -> slot 1 */
++	{ 0x5038u, 0x5050u, 96u },              /* MCLK2 -> slot 2 */
++	{ 0x5054u, 0x506cu, 97u },              /* MCLK3 -> slot 4 (macro) */
++	{ 0x5070u, 0x5088u, 98u },              /* MCLK4 -> slot 3 (tele) */
++};
++
++static const struct cam_slot cam_slots[5] = {
++	/* name        addr  bus mclk reset  LDOs (VANA,VDIG,CUSTOM1)   mV                    DVIG   phy  vaf */
++	{ "main",      0x10, 0,  0,   90,  { 3, 0, 5 }, { 2900, 0, 1800 },    TRUE,  2, CAM_VAF_LDOC9 },
++	{ "ultrawide", 0x1a, 1,  1,   78,  { 4, 1, 0 }, { 2800, 1050, 0 },    FALSE, 0, CAM_VAF_NONE },
++	{ "front",     0x10, 1,  2,   76,  { 6, 0, 0 }, { 2900, 0, 0 },       TRUE,  4, CAM_VAF_NONE },
++	{ "tele",      0x2d, 2,  4,   92,  { 7, 2, 0 }, { 2800, 1050, 0 },    FALSE, 1, CAM_VAF_LDOC5 },
++	{ "macro",     0x3d, 2,  3,   130, { 4, 0, 0 }, { 2800, 0, 0 },       FALSE, 3, CAM_VAF_NONE },
++};
++
++static const uint8_t cam_slot_order[5] = { 2, 0, 1, 3, 4 };    /* front first: plan section 2.3.6 */
++
++/* Every camera pin: 5 resets, 5 MCLKs, 8 CCI bit-bang lines, PM8008 EN, PM8008 I2C, DVIG0. */
++static const unsigned cam_all_pins[] = {
++	76u, 78u, 90u, 92u,
++	94u, 95u, 96u, 97u, 98u,
++	101u, 102u, 103u, 104u, 105u, 106u, 107u, 108u,
++	112u, 115u, 116u, 125u, 130u
++};
++#define CAM_PIN_COUNT (sizeof(cam_all_pins) / sizeof(cam_all_pins[0]))
++
++static const struct cam_i2c_io cam_cci_io[4] = {
++	{ 101u, 102u },                         /* CCI0 master 0: slot 0 */
++	{ 103u, 104u },                         /* CCI0 master 1: slot 1, and slot 2 by its own property */
++	{ 105u, 106u },                         /* CCI1 master 0: slot 3, slot 4 */
++	{ 107u, 108u },                         /* CCI1 master 1: slot 2's other candidate bus */
++};
++
++/* PM8008 I2C: gpio115 = SDA, gpio116 = SCL (the board's qupv3_se2 / qup2 pins, bit-banged as GPIO). */
++static const struct cam_i2c_io cam_pm_io = { CAM_PIN_PM_SDA, CAM_PIN_PM_SCL };
++
++/* ---- globals ------------------------------------------------------------------------------------------------ */
++
++static vm_offset_t cam_tlmm_north, cam_tlmm_south, cam_camcc, cam_gcc;
++
++/* boot arguments; all zero/default-initialised until sweet_cam_init() parses them */
++static int cam_mode;                            /* sweetcam: 0 off, 1 look, 2 probe, 3 ID run */
++static int cam_pmic;                            /* sweetcam_pmic: must be exactly 1 for mode 3 */
++static int cam_slot = -1;                       /* sweetcam_slot: -1 all, 0..4 one */
++static int cam_bus = -1;                        /* sweetcam_bus: -1 table, 0..3 forced CCI group */
++static int cam_scan = 1;                        /* sweetcam_scan: 1 scan the other buses after a NACK */
++static int cam_rpmh_mode = 1;                   /* sweetcam_rpmh: 0 never, 1 T0->T1->T2, 2 start at T2 */
++static int cam_delay_ms = 20;                   /* sweetcam_delay: ms after reset release before reading ID */
++static int cam_nopd;                            /* sweetcam_nopd: 1 leave rails/MCLK/reset/pins on (debug only) */
++static int cam_noi2c;                           /* sweetcam_noi2c: 1 makes probe behave like look (no I2C) */
++static int cam_dump;                            /* sweetcam_dump: 1 dumps OV02B10 regs 0x00..0x0f on failure */
++
++struct cam_pin_save {
++	unsigned pin;
++	uint32_t cfg;
++	uint32_t io;
++	boolean_t saved;
++};
++static struct cam_pin_save cam_saved_pins[CAM_PIN_COUNT];
++static boolean_t cam_pins_are_saved;
++
++struct cam_ldo_run {
++	boolean_t enabled_by_us;                /* this run turned the rail on: power-off must clear bit 7 */
++	boolean_t pre_on;                       /* the rail was already on before us: never write it, leave it on */
++};
++static struct cam_ldo_run cam_ldo_run[8];
++
++struct cam_mclk_run {
++	boolean_t touched;
++	boolean_t was_on;                       /* pre-on, reused as-is: never touch RCG/CBCR/pin */
++	boolean_t cfg_written;
++	boolean_t branch_on;
++	boolean_t pin_touched;
++	uint32_t orig_cfg;
++	uint32_t orig_cbcr;
++};
++static struct cam_mclk_run cam_mclk_run[5];
++
++struct cam_id_result {
++	boolean_t pass;
++	unsigned bus;
++	uint16_t id;                            /* raw observed value (2 bytes, or 1 byte in the low half) */
++	uint16_t reg;
++	const char *chip;
++	const char *probe;
++	unsigned tries;
++	unsigned probes;
++	int last_rc;                            /* 0 if the last read succeeded but did not match */
++	boolean_t one_byte;
++};
++static struct cam_id_result cam_results[5];
++static int cam_result_tier[5];
++static boolean_t cam_attempted[5];
++
++static int cam_tier_reached;                    /* highest tier that has succeeded so far in this run */
++static boolean_t cam_ahb_ready, cam_gdsc_ready;
++static boolean_t cam_rpmh_ldoa15_done, cam_rpmh_ldoc5_done, cam_rpmh_ldoc9_done;
++static boolean_t cam_reset_asserted[5];
++static boolean_t cam_dvig_on[5];
++static uint8_t cam_chip_en_orig;
++static boolean_t cam_chip_en_changed;
++
++/* ---- small register, timing and error-text helpers ---------------------------------------------------------- */
++
++static uint32_t
++cam_rd32(vm_offset_t addr)
++{
++	return *(volatile uint32_t *)addr;
++}
++
++static void
++cam_wr32(vm_offset_t addr, uint32_t value)
++{
++	*(volatile uint32_t *)addr = value;
++}
++
++static void
++cam_delay(void)
++{
++	delay(CAM_I2C_US);
++}
++
++static void
++cam_wait_us(unsigned us)
++{
++	if (us != 0) {
++		delay_for_interval((uint64_t)us, NSEC_PER_USEC);
++	}
++}
++
++static void
++cam_wait_ms(unsigned ms)
++{
++	if (ms != 0) {
++		delay_for_interval((uint64_t)ms, NSEC_PER_MSEC);
++	}
++}
++
++/*
++ * Absolute-time helpers for the per-transaction I2C budget.  kern/clock.h includes <mach/mach_time.h>, and
++ * mach_absolute_time() uses the same timebase that nanoseconds_to_absolutetime() converts into.
++ */
++static uint64_t
++cam_deadline_after_us(unsigned us)
++{
++	uint64_t ticks = 0;
++
++	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &ticks);
++	return mach_absolute_time() + ticks;
++}
++
++static boolean_t
++cam_deadline_expired(uint64_t deadline)
++{
++	return mach_absolute_time() >= deadline;
++}
++
++static const char *
++cam_rc_text(int rc)
++{
++	switch (rc) {
++	case 0:
++		return "ok";
++	case -ENXIO:
++		return "NACK";
++	case -ETIMEDOUT:
++		return "timeout";
++	case -EPERM:
++		return "refused";
++	case -EIO:
++		return "io-error";
++	case -EINVAL:
++		return "invalid";
++	default:
++		return "error";
++	}
++}
++
++/* ---- TLMM pins: tile/address, cfg/io primitives, save/restore ----------------------------------------------- */
++
++/*
++ * Plan section 1.5, cross-checked against pinctrl-sm8250.c and device-report/fdt.dts:
++ *   SOUTH = {76, 90, 125, 130}
++ *   NORTH = {78, 92, 94, 95, 96, 97, 98, 101..108, 112, 115, 116}
++ *   WEST  = none used.
++ * A pin not in this table has no address and is never written (cam_pin_phys() returns 0).
++ */
++static int
++cam_pin_tile(unsigned pin)
++{
++	switch (pin) {
++	case 76u:
++	case 90u:
++	case 125u:
++	case 130u:
++		return 0;                       /* SOUTH */
++	case 78u:
++	case 92u:
++	case 94u:
++	case 95u:
++	case 96u:
++	case 97u:
++	case 98u:
++	case 101u:
++	case 102u:
++	case 103u:
++	case 104u:
++	case 105u:
++	case 106u:
++	case 107u:
++	case 108u:
++	case 112u:
++	case 115u:
++	case 116u:
++		return 1;                       /* NORTH */
++	default:
++		return -1;
++	}
++}
++
++static vm_offset_t
++cam_pin_phys(unsigned pin)
++{
++	int tile = cam_pin_tile(pin);
++
++	if (tile < 0) {
++		return 0;
++	}
++	if (tile == 0) {
++		if (cam_tlmm_south == 0) {
++			return 0;
++		}
++		return cam_tlmm_south + (vm_offset_t)pin * 0x1000u;
++	}
++	if (cam_tlmm_north == 0) {
++		return 0;
++	}
++	return cam_tlmm_north + (vm_offset_t)pin * 0x1000u;
++}
++
++static const char *
++cam_pin_tile_name(int tile)
++{
++	if (tile == 0) {
++		return "SOUTH";
++	}
++	if (tile == 1) {
++		return "NORTH";
++	}
++	return "UNKNOWN";
++}
++
++static const char *
++cam_pin_role(unsigned pin)
++{
++	switch (pin) {
++	case 76u:
++		return "reset2";
++	case 78u:
++		return "reset1";
++	case 90u:
++		return "reset0";
++	case 92u:
++		return "reset3";
++	case 94u:
++		return "mclk0";
++	case 95u:
++		return "mclk1";
++	case 96u:
++		return "mclk2";
++	case 97u:
++		return "mclk3";
++	case 98u:
++		return "mclk4";
++	case 101u:
++		return "cci0_sda";
++	case 102u:
++		return "cci0_scl";
++	case 103u:
++		return "cci1_sda";
++	case 104u:
++		return "cci1_scl";
++	case 105u:
++		return "cci2_sda";
++	case 106u:
++		return "cci2_scl";
++	case 107u:
++		return "cci3_sda";
++	case 108u:
++		return "cci3_scl";
++	case 112u:
++		return "pm_en";
++	case 115u:
++		return "pm_sda";
++	case 116u:
++		return "pm_scl";
++	case 125u:
++		return "dvig0";
++	case 130u:
++		return "reset4";
++	default:
++		return "?";
++	}
++}
++
++static uint32_t
++cam_drive_bits(unsigned ma)
++{
++	if (ma > 16u) {
++		ma = 16u;
++	}
++	return ma >= 2u ? ((((uint32_t)ma / 2u) - 1u) << 6) : 0u;
++}
++
++/* GPIO, input, with the given pull.  Used for bit-bang "released" lines (pull-up) and idle inputs. */
++static void
++cam_pin_gpio_in(unsigned pin, uint32_t pull)
++{
++	vm_offset_t base = cam_pin_phys(pin);
++
++	if (base == 0) {
++		return;
++	}
++	cam_wr32(base, (pull & 3u) | cam_drive_bits(2u));
++}
++
++/*
++ * GPIO output: set the output latch first, then enable the driver (plan section 1.5: "先写 IO 再开 OE").
++ * Push-pull reset lines use pull none, 2 mA, cfg = 0x200; gpio112 uses pull-up as pm8008_active does.
++ */
++static void
++cam_pin_gpio_out(unsigned pin, boolean_t high, uint32_t pull, unsigned ma)
++{
++	vm_offset_t base = cam_pin_phys(pin);
++
++	if (base == 0) {
++		return;
++	}
++	cam_wr32(base + 4u, high ? 2u : 0u);
++	cam_wr32(base, (pull & 3u) | cam_drive_bits(ma) | (1u << 9));
++}
++
++/* Peripheral function (cam_mclk = 1), output disabled: (cfg & ~0x3ff) | (fn << 2) | drive. */
++static void
++cam_pin_func(unsigned pin, unsigned fn, uint32_t pull, unsigned ma)
++{
++	vm_offset_t base = cam_pin_phys(pin);
++
++	if (base == 0) {
++		return;
++	}
++	cam_wr32(base, (pull & 3u) | ((fn & 0xfu) << 2) | cam_drive_bits(ma));
++}
++
++/* Reset line as a plain push-pull GPIO output: cfg = 0x200 (gpio, no pull, 2 mA, OE); high = out of reset. */
++static void
++cam_pin_push_pull(unsigned pin, boolean_t high)
++{
++	cam_pin_gpio_out(pin, high, CAM_PULL_NONE, 2u);
++}
++
++static unsigned
++cam_pin_level(unsigned pin)
++{
++	vm_offset_t base = cam_pin_phys(pin);
++
++	if (base == 0) {
++		return 0;
++	}
++	return cam_rd32(base + 4u) & 1u;
++}
++
++static void
++cam_pins_save_all(void)
++{
++	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
++		unsigned pin = cam_all_pins[i];
++		vm_offset_t base = cam_pin_phys(pin);
++
++		cam_saved_pins[i].pin = pin;
++		cam_saved_pins[i].cfg = 0;
++		cam_saved_pins[i].io = 0;
++		cam_saved_pins[i].saved = FALSE;
++		if (base != 0) {
++			cam_saved_pins[i].cfg = cam_rd32(base);
++			cam_saved_pins[i].io = cam_rd32(base + 4u);
++			cam_saved_pins[i].saved = TRUE;
++		}
++	}
++	cam_pins_are_saved = TRUE;
++}
++
++/* Restore one pin to its pre-run CFG/IO.  Latch value first, then CFG, so an output never glitches. */
++static void
++cam_pin_restore_one(unsigned pin)
++{
++	if (!cam_pins_are_saved) {
++		return;
++	}
++	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
++		struct cam_pin_save *p = &cam_saved_pins[i];
++
++		if (p->pin == pin && p->saved) {
++			vm_offset_t base = cam_pin_phys(pin);
++
++			if (base != 0) {
++				cam_wr32(base + 4u, p->io & 2u);
++				cam_wr32(base, p->cfg);
++			}
++			return;
++		}
++	}
++}
++
++static void
++cam_pins_restore_all(void)
++{
++	unsigned restored = 0;
++
++	if (!cam_pins_are_saved) {
++		return;
++	}
++	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
++		struct cam_pin_save *p = &cam_saved_pins[i];
++		vm_offset_t base;
++
++		if (!p->saved) {
++			continue;
++		}
++		base = cam_pin_phys(p->pin);
++		if (base == 0) {
++			continue;
++		}
++		cam_wr32(base + 4u, p->io & 2u);
++		cam_wr32(base, p->cfg);
++		restored++;
++	}
++	cam_pins_are_saved = FALSE;
++	printf("SWEET CAM: teardown: restored %u pins to their pre-run CFG/IO\n", restored);
++}
++
++/* ---- bit-banged I2C (the sweet_haptic.c mechanism, generalised over the two lines) ---------------------------- */
++
++/*
++ * One open-drain line: high = release (gpio input, pull-up); low = output 0, pull none, 2 mA.
++ * Reading the pad is IO bit 0; writing the output latch is IO bit 1 (2 = high, 0 = low).
++ */
++static void
++cam_i2c_line(unsigned pin, boolean_t high)
++{
++	if (high) {
++		cam_pin_gpio_in(pin, CAM_PULL_UP);
++	} else {
++		cam_pin_gpio_out(pin, FALSE, CAM_PULL_NONE, 2u);
++	}
++}
++
++/*
++ * Release SCL and wait for it to read high.  Returns -ETIMEDOUT if SCL stays low for 25 ms or if the
++ * transaction's absolute deadline has already passed (a stuck line or a very long clock stretch).
++ */
++static int
++cam_scl_high(unsigned scl, uint64_t deadline)
++{
++	cam_i2c_line(scl, TRUE);
++	if (cam_deadline_expired(deadline)) {
++		return -ETIMEDOUT;
++	}
++	for (unsigned i = 0; i < CAM_I2C_SCL_POLLS; i++) {
++		if (cam_pin_level(scl) != 0u) {
++			return 0;
++		}
++		if (cam_deadline_expired(deadline)) {
++			return -ETIMEDOUT;
++		}
++		delay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++/* START / repeated START: SDA released while SCL high, then SDA low, then SCL low. */
++static int
++cam_i2c_start(const struct cam_i2c_io *io, uint64_t deadline)
++{
++	int rc;
++
++	if (cam_deadline_expired(deadline)) {
++		return -ETIMEDOUT;
++	}
++	cam_i2c_line(io->sda, TRUE);
++	rc = cam_scl_high(io->scl, deadline);
++	if (rc != 0) {
++		return rc;
++	}
++	cam_delay();
++	cam_i2c_line(io->sda, FALSE);
++	cam_delay();
++	cam_i2c_line(io->scl, FALSE);
++	cam_delay();
++	return 0;
++}
++
++/* STOP: SDA low, SCL released high, SDA released high.  Best effort even if SCL sticks. */
++static void
++cam_i2c_stop(const struct cam_i2c_io *io, uint64_t deadline)
++{
++	cam_i2c_line(io->sda, FALSE);
++	cam_delay();
++	(void)cam_scl_high(io->scl, deadline);
++	cam_delay();
++	cam_i2c_line(io->sda, TRUE);
++	cam_delay();
++}
++
++/*
++ * One byte, MSB first, then the ninth clock for ACK: 0 = ACK, -ENXIO = NACK, -ETIMEDOUT = SCL stuck low or
++ * transaction deadline reached.
++ */
++static int
++cam_i2c_tx(const struct cam_i2c_io *io, uint8_t byte, uint64_t deadline)
++{
++	int rc;
++
++	if (cam_deadline_expired(deadline)) {
++		return -ETIMEDOUT;
++	}
++	for (int i = 7; i >= 0; i--) {
++		cam_i2c_line(io->sda, ((byte >> i) & 1u) != 0u);
++		cam_delay();
++		rc = cam_scl_high(io->scl, deadline);
++		if (rc != 0) {
++			return rc;
++		}
++		cam_delay();
++		cam_i2c_line(io->scl, FALSE);
++		cam_delay();
++	}
++	cam_i2c_line(io->sda, TRUE);
++	cam_delay();
++	rc = cam_scl_high(io->scl, deadline);
++	if (rc != 0) {
++		cam_i2c_line(io->scl, FALSE);
++		return rc;
++	}
++	cam_delay();
++	rc = cam_pin_level(io->sda) != 0u ? -ENXIO : 0;
++	cam_i2c_line(io->scl, FALSE);
++	cam_delay();
++	return rc;
++}
++
++/* One byte, MSB first; ack=TRUE acknowledges it.  Returns 0, -ETIMEDOUT if SCL sticks or the deadline passes. */
++static int
++cam_i2c_rx(const struct cam_i2c_io *io, boolean_t ack, uint8_t *out, uint64_t deadline)
++{
++	uint8_t byte = 0;
++	int rc;
++
++	if (cam_deadline_expired(deadline)) {
++		return -ETIMEDOUT;
++	}
++	cam_i2c_line(io->sda, TRUE);
++	for (int i = 7; i >= 0; i--) {
++		cam_delay();
++		rc = cam_scl_high(io->scl, deadline);
++		if (rc != 0) {
++			cam_i2c_line(io->scl, FALSE);
++			cam_i2c_line(io->sda, TRUE);
++			return rc;
++		}
++		cam_delay();
++		if (cam_pin_level(io->sda) != 0u) {
++			byte = (uint8_t)(byte | (1u << i));
++		}
++		cam_i2c_line(io->scl, FALSE);
++	}
++	cam_i2c_line(io->sda, !ack);
++	cam_delay();
++	rc = cam_scl_high(io->scl, deadline);
++	if (rc != 0) {
++		cam_i2c_line(io->scl, FALSE);
++		cam_i2c_line(io->sda, TRUE);
++		return rc;
++	}
++	cam_delay();
++	cam_i2c_line(io->scl, FALSE);
++	cam_i2c_line(io->sda, TRUE);
++	cam_delay();
++	*out = byte;
++	return 0;
++}
++
++/*
++ * Nine SCL pulses and STOP if a slave is still holding SDA low.  Touches only the two wires and stops early if
++ * the transaction deadline expires (the caller's STOP still releases the lines).
++ */
++static void
++cam_i2c_recover(const struct cam_i2c_io *io, uint64_t deadline)
++{
++	cam_i2c_line(io->sda, TRUE);
++	for (unsigned i = 0; i < 9; i++) {
++		if (cam_deadline_expired(deadline)) {
++			break;
++		}
++		cam_i2c_line(io->scl, FALSE);
++		cam_delay();
++		if (cam_scl_high(io->scl, deadline) != 0) {
++			break;
++		}
++		cam_delay();
++	}
++	cam_i2c_stop(io, deadline);
++}
++
++/*
++ * Register read on the given pair of lines:
++ *   START, addr<<1, [reg hi], reg lo, repeated START, (addr<<1)|1, n bytes (ACK except the last), STOP.
++ * reg_bytes = 0, 1 or 2; the register is sent MSB first.  The whole transaction (START..STOP, plus recovery if
++ * a slave holds SDA low) shares one 30 ms absolute-time budget; exceeding it returns -ETIMEDOUT.
++ * Returns 0, -ENXIO, -ETIMEDOUT or -EINVAL.
++ */
++static int
++cam_i2c_read_io(const struct cam_i2c_io *io, uint8_t addr7, uint16_t reg, unsigned reg_bytes, uint8_t *buf, unsigned n)
++{
++	uint64_t deadline;
++	int rc;
++
++	if (io == NULL || buf == NULL || n == 0 || n > 4 || reg_bytes > 2) {
++		return -EINVAL;
++	}
++	deadline = cam_deadline_after_us(CAM_I2C_TOTAL_US);
++	rc = cam_i2c_start(io, deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	rc = cam_i2c_tx(io, (uint8_t)(addr7 << 1), deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	if (reg_bytes == 2u) {
++		rc = cam_i2c_tx(io, (uint8_t)(reg >> 8), deadline);
++		if (rc != 0) {
++			goto out;
++		}
++	}
++	if (reg_bytes >= 1u) {
++		rc = cam_i2c_tx(io, (uint8_t)(reg & 0xffu), deadline);
++		if (rc != 0) {
++			goto out;
++		}
++	}
++	rc = cam_i2c_start(io, deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	rc = cam_i2c_tx(io, (uint8_t)((addr7 << 1) | 1u), deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		rc = cam_i2c_rx(io, i + 1u < n, &buf[i], deadline);
++		if (rc != 0) {
++			goto out;
++		}
++	}
++	rc = 0;
++out:
++	cam_i2c_stop(io, deadline);
++	if (cam_pin_level(io->sda) == 0u && !cam_deadline_expired(deadline)) {
++		cam_i2c_recover(io, deadline);
++	}
++	if (rc == 0 && cam_deadline_expired(deadline)) {
++		rc = -ETIMEDOUT;
++	}
++	return rc;
++}
++
++/*
++ * Register write on the given lines: START, addr<<1, reg (1 or 2 bytes, MSB first), data bytes, STOP.
++ * Only the PM8008 path uses this, through pm_write_reg(); sensor IDs are read-only in C1.
++ * Shares the same 30 ms whole-transaction budget as cam_i2c_read_io().
++ */
++static int
++cam_i2c_write_io(const struct cam_i2c_io *io, uint8_t addr7, uint16_t reg, unsigned reg_bytes,
++    const uint8_t *data, unsigned n)
++{
++	uint64_t deadline;
++	int rc;
++
++	if (io == NULL || data == NULL || n == 0 || reg_bytes == 0 || reg_bytes > 2) {
++		return -EINVAL;
++	}
++	deadline = cam_deadline_after_us(CAM_I2C_TOTAL_US);
++	rc = cam_i2c_start(io, deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	rc = cam_i2c_tx(io, (uint8_t)(addr7 << 1), deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	if (reg_bytes == 2u) {
++		rc = cam_i2c_tx(io, (uint8_t)(reg >> 8), deadline);
++		if (rc != 0) {
++			goto out;
++		}
++	}
++	rc = cam_i2c_tx(io, (uint8_t)(reg & 0xffu), deadline);
++	if (rc != 0) {
++		goto out;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		rc = cam_i2c_tx(io, data[i], deadline);
++		if (rc != 0) {
++			goto out;
++		}
++	}
++	rc = 0;
++out:
++	cam_i2c_stop(io, deadline);
++	if (cam_pin_level(io->sda) == 0u && !cam_deadline_expired(deadline)) {
++		cam_i2c_recover(io, deadline);
++	}
++	if (rc == 0 && cam_deadline_expired(deadline)) {
++		rc = -ETIMEDOUT;
++	}
++	return rc;
++}
++
++static int
++cam_cci_read(int bus, uint8_t addr7, uint16_t reg, unsigned reg_bytes, uint8_t *buf, unsigned n)
++{
++	if (bus < 0 || bus >= 4) {
++		return -EINVAL;
++	}
++	return cam_i2c_read_io(&cam_cci_io[bus], addr7, reg, reg_bytes, buf, n);
++}
++
++/* ---- PM8008: whitelist, tunnelled reads/writes, LDO state machine ------------------------------------------- */
++
++/*
++ * The complete PM8008 write whitelist (plan section 1.6):
++ *   0x08: 0x0950  MISC_CHIP_ENABLE bit 0
++ *   0x09: 0x4000 + 0x100*(n-1) + {0x40 VSET_LB, 0x41 VSET_UB, 0x45 MODE_CTL1, 0x46 ENABLE}, n = 1..7
++ * Nothing else may be written.  l6 is 0x4500 and l7 is 0x4600 (not the DTS's erroneous @4400).
++ */
++static boolean_t
++cam_pm_reg_writable(uint8_t addr, uint16_t reg)
++{
++	if (addr == PM8008_CHIP_ADDR) {
++		return reg == PM8008_CHIP_ENABLE ? TRUE : FALSE;
++	}
++	if (addr == PM8008_LDO_ADDR) {
++		for (unsigned n = 1; n <= 7; n++) {
++			uint16_t base = (uint16_t)PM8008_LDO_BASE(n);
++
++			if (reg == (uint16_t)(base + PM8008_LDO_VSET_LB) ||
++			    reg == (uint16_t)(base + PM8008_LDO_VSET_UB) ||
++			    reg == (uint16_t)(base + PM8008_LDO_MODE_CTL1) ||
++			    reg == (uint16_t)(base + PM8008_LDO_ENABLE)) {
++				return TRUE;
++			}
++		}
++	}
++	return FALSE;
++}
++
++static int
++pm_read_reg(uint8_t addr, uint16_t reg, uint8_t *buf, unsigned n)
++{
++	int rc = -EIO;
++
++	for (unsigned t = 1; t <= CAM_IO_TRIES; t++) {
++		rc = cam_i2c_read_io(&cam_pm_io, addr, reg, 2u, buf, n);
++		if (rc == 0) {
++			return 0;
++		}
++		if (t < CAM_IO_TRIES) {
++			cam_wait_ms(1);
++		}
++	}
++	return rc;
++}
++
++/*
++ * The only PM8008 write entry point.  Two independent gates: the run must be mode 3 with sweetcam_pmic == 1,
++ * and the address must be in cam_pm_reg_writable().  Every byte is written and then read back; mismatch or
++ * transport error is retried up to 4 times, 1 ms apart.  This is what makes mode 1, mode 2 and a refused
++ * mode 3 structurally unable to write the PMIC.
++ */
++static int
++pm_write_reg(uint8_t addr, uint16_t reg, uint8_t value)
++{
++	uint8_t back = 0;
++	int rc = -EIO;
++
++	if (cam_mode != 3 || cam_pmic != 1) {
++		printf("SWEET CAM: ERROR PM8008 write refused: mode=%d pmic=%d (needs sweetcam=3 + sweetcam_pmic=1)\n",
++		    cam_mode, cam_pmic);
++		return -EPERM;
++	}
++	if (!cam_pm_reg_writable(addr, reg)) {
++		printf("SWEET CAM: ERROR PM8008 write refused: 0x%02x:0x%04x is not in the C1 whitelist\n",
++		    (unsigned)addr, (unsigned)reg);
++		return -EPERM;
++	}
++	for (unsigned t = 1; t <= CAM_IO_TRIES; t++) {
++		rc = cam_i2c_write_io(&cam_pm_io, addr, reg, 2u, &value, 1u);
++		if (rc == 0) {
++			rc = cam_i2c_read_io(&cam_pm_io, addr, reg, 2u, &back, 1u);
++			if (rc == 0 && back == value) {
++				return 0;
++			}
++			if (rc == 0) {
++				rc = -EIO;
++			}
++		}
++		if (t < CAM_IO_TRIES) {
++			cam_wait_ms(1);
++		}
++	}
++	printf("SWEET CAM: ERROR PM8008 write 0x%02x:0x%04x <- 0x%02x failed: rc=%d (%s), readback=0x%02x\n",
++	    (unsigned)addr, (unsigned)reg, (unsigned)value, rc, cam_rc_text(rc), (unsigned)back);
++	return rc;
++}
++
++/*
++ * Poll LDO n STATUS1 for bit 7 ready (plan section 2.3.3): at most 10 reads, spaced
++ * 20 + mv*1000/38400 + 1 us.  STATUS1 0xff is treated as no answer and retried.  Over-current (bit 5) is
++ * checked BEFORE ready: a status with both bits set (e.g. 0xa0) is not success.  On the first OCP sighting
++ * the code waits 2 ms and re-reads once; only a clean re-read (OCP clear and READY set, not 0xff) is accepted,
++ * otherwise the rail is reported as over-current and -EIO is returned immediately (no further retries).
++ * Without OCP, READY means success; other status bytes and transport errors are retried until the 10-read
++ * budget is spent.  Returns 0 when ready (READY set, OCP clear), -EIO for over-current, else the last
++ * transport error or -ETIMEDOUT; status_out is the last value read.
++ */
++static int
++cam_wait_ldo_ready(unsigned n, unsigned mv, uint8_t *status_out)
++{
++	uint16_t reg = (uint16_t)(PM8008_LDO_BASE(n) + PM8008_LDO_STATUS1);
++	unsigned interval_us = 20u + (mv * 1000u) / 38400u + 1u;
++	uint8_t status = 0;
++	int last_rc = 0;
++
++	for (unsigned i = 0; i < 10; i++) {
++		int rc = pm_read_reg(PM8008_LDO_ADDR, reg, &status, 1u);
++
++		if (rc != 0) {
++			last_rc = rc;
++			delay_for_interval((uint64_t)interval_us, NSEC_PER_USEC);
++			continue;
++		}
++		last_rc = 0;
++		if (status == 0xffu) {
++			/* "a status of all ones, which is no answer": retry until the read budget is spent. */
++			delay_for_interval((uint64_t)interval_us, NSEC_PER_USEC);
++			continue;
++		}
++		if ((status & PM8008_LDO_OCP) != 0u) {
++			uint8_t again = 0;
++			int rc2;
++
++			cam_wait_ms(2);         /* let the OCP comparator settle (redwood PM8008_GOES) */
++			rc2 = pm_read_reg(PM8008_LDO_ADDR, reg, &again, 1u);
++			if (rc2 != 0) {
++				*status_out = status;
++				printf("SWEET CAM: ERROR PM8008 l%u: over-current (OCP) at %u mV: STATUS1=0x%02x, 2 ms re-read failed rc=%d (%s); refusing rail\n",
++				    n, mv, (unsigned)status, rc2, cam_rc_text(rc2));
++				return -EIO;
++			}
++			if (again == 0xffu || (again & PM8008_LDO_OCP) != 0u ||
++			    (again & PM8008_LDO_READY) == 0u) {
++				*status_out = again;
++				printf("SWEET CAM: ERROR PM8008 l%u: over-current (OCP) at %u mV: STATUS1=0x%02x, 2 ms re-read=0x%02x (ready=%u, ocp=%u%s); refusing rail\n",
++				    n, mv, (unsigned)status, (unsigned)again,
++				    (unsigned)((again >> 7) & 1u), (unsigned)((again >> 5) & 1u),
++				    again == 0xffu ? ", all ones = no answer" : "");
++				return -EIO;
++			}
++			printf("SWEET CAM: PM8008 l%u: over-current flag cleared after 2 ms (STATUS1 0x%02x -> 0x%02x, ready)\n",
++			    n, (unsigned)status, (unsigned)again);
++			status = again;
++			/* Fall through to the READY success check with the clean sample. */
++		}
++		if ((status & PM8008_LDO_READY) != 0u) {
++			*status_out = status;
++			return 0;
++		}
++		delay_for_interval((uint64_t)interval_us, NSEC_PER_USEC);
++	}
++	*status_out = status;
++	return last_rc != 0 ? last_rc : -ETIMEDOUT;
++}
++
++/*
++ * Bring PM8008 LDO n up to mv mV (idempotent, minimal writes):
++ *  - already on (ENABLE bit 7 set): the rail is somebody else's state; make NO write at all, log what was
++ *    read, and reuse it as-is.  Plan section 2.3.3: "already on -> do not touch".  If its voltage/mode is
++ *    not what this slot wants the ID read will simply fail; power-off leaves the rail on.
++ *  - off: write VSET_LB, VSET_UB, MODE_CTL1 = (mode & ~7) | 7, then ENABLE |= 0x80, each with readback;
++ *    poll STATUS1.  On success enabled_by_us is set so power-off clears ENABLE bit 7.
++ */
++static int
++pm_cam_ldo_on(unsigned n, unsigned mv)
++{
++	uint16_t base;
++	uint8_t enable = 0, mode = 0, vset_lo = 0, vset_hi = 0, status = 0, back = 0;
++	unsigned vset;
++	int rc;
++
++	if (n < 1u || n > 7u) {
++		return -EINVAL;
++	}
++	if (cam_ldo_run[n].enabled_by_us) {
++		return 0;
++	}
++	base = (uint16_t)PM8008_LDO_BASE(n);
++	rc = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_ENABLE), &enable, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: ENABLE read failed rc=%d (%s)\n", n, rc, cam_rc_text(rc));
++		return rc;
++	}
++	rc = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_MODE_CTL1), &mode, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: MODE_CTL1 read failed rc=%d (%s)\n", n, rc, cam_rc_text(rc));
++		return rc;
++	}
++	rc = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_LB), &vset_lo, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: VSET_LB read failed rc=%d (%s)\n", n, rc, cam_rc_text(rc));
++		return rc;
++	}
++	rc = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_UB), &vset_hi, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: VSET_UB read failed rc=%d (%s)\n", n, rc, cam_rc_text(rc));
++		return rc;
++	}
++	vset = (unsigned)vset_lo | ((unsigned)vset_hi << 8);
++
++	if ((enable & PM8008_LDO_EN_BIT) != 0u) {
++		cam_ldo_run[n].pre_on = TRUE;
++		if (vset == mv && (mode & 7u) == 7u) {
++			printf("SWEET CAM: PM8008 l%u: already on at %u mV (vset=0x%04x, mode=0x%02x, enable=0x%02x); pre-existing, reuse as-is, no write\n",
++			    n, mv, vset, (unsigned)mode, (unsigned)enable);
++		} else {
++			printf("SWEET CAM: WARNING PM8008 l%u: already on at %u mV mode=0x%02x (wanted %u mV mode=7); pre-existing rail left untouched, reuse as-is (ID may fail)\n",
++			    n, vset, (unsigned)mode, mv);
++		}
++		return 0;
++	}
++
++	rc = pm_write_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_LB), (uint8_t)(mv & 0xffu));
++	if (rc == 0) {
++		rc = pm_write_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_UB),
++		    (uint8_t)((mv >> 8) & 0xffu));
++	}
++	if (rc == 0) {
++		rc = pm_write_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_MODE_CTL1),
++		    (uint8_t)((mode & ~7u) | 7u));
++	}
++	if (rc == 0) {
++		rc = pm_write_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_ENABLE),
++		    (uint8_t)(enable | PM8008_LDO_EN_BIT));
++		/* ENABLE was attempted: even if its readback failed, let power-off try to clear bit 7. */
++		cam_ldo_run[n].enabled_by_us = TRUE;
++	}
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: enable sequence failed at %u mV rc=%d (%s)\n",
++		    n, mv, rc, cam_rc_text(rc));
++		return rc;
++	}
++	rc = cam_wait_ldo_ready(n, mv, &status);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: enabled at %u mV but STATUS1=0x%02x not ready rc=%d (%s)\n",
++		    n, mv, (unsigned)status, rc, cam_rc_text(rc));
++		return rc;
++	}
++	rc = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_ENABLE), &back, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 l%u: ENABLE readback failed rc=%d (%s)\n", n, rc, cam_rc_text(rc));
++		return rc;
++	}
++	printf("SWEET CAM: PM8008 l%u: on at %u mV (vset=0x%04x, mode=0x%02x, enable=0x%02x readback, status1=0x%02x)\n",
++	    n, mv, mv, (unsigned)((mode & ~7u) | 7u), (unsigned)back, (unsigned)status);
++	return 0;
++}
++
++/*
++ * Power LDO n down if this run enabled it (ENABLE &= ~0x80, then a fresh ENABLE readback); a pre-existing rail
++ * we only reused is left exactly as found.  The enabled_by_us flag is cleared only when bit 7 is read back as 0:
++ * on a read failure, write failure, readback failure or still-set bit 7 it stays set so the caller's final
++ * sweep can retry and the summary can report teardown incomplete.  Returns 0 when the rail is confirmed off
++ * (or was not ours), otherwise the transport error or -EIO.  Idempotent.
++ */
++static int
++pm_cam_ldo_off(unsigned n)
++{
++	if (n < 1u || n > 7u) {
++		return -EINVAL;
++	}
++	if (!cam_ldo_run[n].enabled_by_us) {
++		if (cam_ldo_run[n].pre_on) {
++			printf("SWEET CAM: PM8008 l%u: pre-existing rail left on, never written (not ours)\n", n);
++			cam_ldo_run[n].pre_on = FALSE;
++		}
++		return 0;
++	}
++	{
++		uint16_t reg = (uint16_t)(PM8008_LDO_BASE(n) + PM8008_LDO_ENABLE);
++		uint8_t enable = 0, off = 0, back = 0;
++		int rc = pm_read_reg(PM8008_LDO_ADDR, reg, &enable, 1u);
++
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR PM8008 l%u: ENABLE read failed during power-off rc=%d (%s); enabled_by_us kept, rail may still be on\n",
++			    n, rc, cam_rc_text(rc));
++			return rc;
++		}
++		if ((enable & PM8008_LDO_EN_BIT) == 0u) {
++			printf("SWEET CAM: PM8008 l%u: already off (enable=0x%02x readback)\n", n, (unsigned)enable);
++			cam_ldo_run[n].enabled_by_us = FALSE;
++			cam_ldo_run[n].pre_on = FALSE;
++			return 0;
++		}
++		off = (uint8_t)(enable & ~PM8008_LDO_EN_BIT);
++		rc = pm_write_reg(PM8008_LDO_ADDR, reg, off);
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR PM8008 l%u: could not switch off rc=%d (%s); enabled_by_us kept, rail may still be on\n",
++			    n, rc, cam_rc_text(rc));
++			return rc;
++		}
++		rc = pm_read_reg(PM8008_LDO_ADDR, reg, &back, 1u);
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR PM8008 l%u: power-off readback failed rc=%d (%s); enabled_by_us kept, rail may still be on\n",
++			    n, rc, cam_rc_text(rc));
++			return rc;
++		}
++		if ((back & PM8008_LDO_EN_BIT) != 0u) {
++			printf("SWEET CAM: ERROR PM8008 l%u: ENABLE readback=0x%02x still has bit7 set; enabled_by_us kept, rail may still be on\n",
++			    n, (unsigned)back);
++			return -EIO;
++		}
++		printf("SWEET CAM: PM8008 l%u: off (enable 0x%02x -> 0x%02x readback, bit7=0 confirmed)\n",
++		    n, (unsigned)enable, (unsigned)back);
++		cam_ldo_run[n].enabled_by_us = FALSE;
++		cam_ldo_run[n].pre_on = FALSE;
++		return 0;
++	}
++}
++
++/* Read the chip revision, check MISC_CHIP_ENABLE and set bit 0 if it is clear (read, log, RMW, read back). */
++static boolean_t
++pm_cam_chip_enable(void)
++{
++	uint8_t revid[4] = { 0, 0, 0, 0 };
++	uint8_t enable = 0, back = 0;
++	int rc;
++
++	rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_REVID, revid, 4u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 REVID read 0x08:0x0100 failed rc=%d (%s); check gpio115/116, gpio112 and the PM8008 supply\n",
++		    rc, cam_rc_text(rc));
++		return FALSE;
++	}
++	printf("SWEET CAM: PM8008 REVID=0x%02x%02x%02x%02x\n",
++	    (unsigned)revid[0], (unsigned)revid[1], (unsigned)revid[2], (unsigned)revid[3]);
++	rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, &enable, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 CHIP_ENABLE read 0x08:0x0950 failed rc=%d (%s)\n", rc, cam_rc_text(rc));
++		return FALSE;
++	}
++	cam_chip_en_orig = enable;
++	printf("SWEET CAM: PM8008 chip_enable=0x%02x (bit0=%u)\n", (unsigned)enable, (unsigned)(enable & 1u));
++	if ((enable & 1u) == 0u) {
++		/*
++		 * From here on bit 0 has been attempted: even if the write or its readback fails, teardown must
++		 * try to restore the original value (and report teardown incomplete if it cannot).
++		 */
++		cam_chip_en_changed = TRUE;
++		rc = pm_write_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, (uint8_t)(enable | 1u));
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR PM8008 chip_enable 0->1 write failed rc=%d (%s); teardown will still restore\n",
++			    rc, cam_rc_text(rc));
++			return FALSE;
++		}
++		rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, &back, 1u);
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR PM8008 chip_enable readback failed rc=%d (%s)\n", rc, cam_rc_text(rc));
++			return FALSE;
++		}
++		printf("SWEET CAM: PM8008 chip enable 0->1 (readback 0x%02x)\n", (unsigned)back);
++		if ((back & 1u) == 0u) {
++			printf("SWEET CAM: ERROR PM8008 chip_enable still 0 after write (readback 0x%02x)\n", (unsigned)back);
++			return FALSE;
++		}
++	} else {
++		printf("SWEET CAM: PM8008 chip enable already 1; left as found\n");
++	}
++	return TRUE;
++}
++
++/*
++ * Restore MISC_CHIP_ENABLE to what it was when the run began, if this run changed it.  The changed flag is
++ * cleared only after the original value is written AND a fresh readback shows bit 0 equals
++ * cam_chip_en_orig & 1; if the write, readback or bit-0 check fails the flag stays set so a final retry can be
++ * made and the caller reports teardown incomplete.  Returns TRUE when nothing is left to restore.
++ */
++static boolean_t
++cam_restore_chip_enable(void)
++{
++	uint8_t back = 0;
++	int rc;
++
++	if (!cam_chip_en_changed) {
++		return TRUE;
++	}
++	printf("SWEET CAM: PM8008 chip_enable restore: attempting write 0x%02x (bit0=%u, as found before run)\n",
++	    (unsigned)cam_chip_en_orig, (unsigned)(cam_chip_en_orig & 1u));
++	rc = pm_write_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, cam_chip_en_orig);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 chip_enable restore to 0x%02x failed rc=%d (%s); changed flag kept, teardown incomplete\n",
++		    (unsigned)cam_chip_en_orig, rc, cam_rc_text(rc));
++		return FALSE;
++	}
++	rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, &back, 1u);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR PM8008 chip_enable restore readback failed rc=%d (%s); changed flag kept, teardown incomplete\n",
++		    rc, cam_rc_text(rc));
++		return FALSE;
++	}
++	if ((back & 1u) != (cam_chip_en_orig & 1u)) {
++		printf("SWEET CAM: ERROR PM8008 chip_enable restore readback=0x%02x (bit0=%u, wanted %u); changed flag kept, teardown incomplete\n",
++		    (unsigned)back, (unsigned)(back & 1u), (unsigned)(cam_chip_en_orig & 1u));
++		return FALSE;
++	}
++	cam_chip_en_changed = FALSE;
++	printf("SWEET CAM: PM8008 chip_enable restored to 0x%02x (readback 0x%02x, bit0=%u; as found before run)\n",
++	    (unsigned)cam_chip_en_orig, (unsigned)back, (unsigned)(back & 1u));
++	return TRUE;
++}
++
++/*
++ * Final LDO sweep for teardown: pm_cam_ldo_off() already ran once per slot, but a rail whose power-off failed
++ * stays marked enabled_by_us.  Retry those rails up to CAM_LDO_SWEEP_TRIES passes (1 ms apart) and report any
++ * rail whose flag could not be cleared as "rail may still be on".  Returns TRUE when no LDO of ours remains.
++ */
++static boolean_t
++cam_ldo_final_sweep(void)
++{
++	for (unsigned pass = 1; pass <= CAM_LDO_SWEEP_TRIES; pass++) {
++		boolean_t wrote_any = FALSE, remaining = FALSE;
++
++		for (unsigned n = 1; n <= 7; n++) {
++			if (!cam_ldo_run[n].enabled_by_us) {
++				continue;
++			}
++			remaining = TRUE;
++			wrote_any = TRUE;
++			if (pm_cam_ldo_off(n) != 0) {
++				printf("SWEET CAM: ERROR final LDO sweep pass %u/%u: l%u power-off failed; %s\n",
++				    pass, CAM_LDO_SWEEP_TRIES, n,
++				    pass < CAM_LDO_SWEEP_TRIES ? "retrying" : "giving up (rail may still be on)");
++			}
++		}
++		if (!remaining) {
++			return TRUE;
++		}
++		remaining = FALSE;
++		for (unsigned n = 1; n <= 7; n++) {
++			if (cam_ldo_run[n].enabled_by_us) {
++				remaining = TRUE;
++				break;
++			}
++		}
++		if (!remaining) {
++			return TRUE;
++		}
++		if (wrote_any && pass < CAM_LDO_SWEEP_TRIES) {
++			cam_wait_ms(1);
++		}
++	}
++	{
++		boolean_t ok = TRUE;
++
++		for (unsigned n = 1; n <= 7; n++) {
++			if (cam_ldo_run[n].enabled_by_us) {
++				ok = FALSE;
++				printf("SWEET CAM: ERROR final LDO sweep: PM8008 l%u could not be confirmed off; rail may still be on\n", n);
++			}
++		}
++		return ok;
++	}
++}
++
++/* Mode 2 only: read-only table of LDO1..7 VSET / MODE / ENABLE / STATUS1.  Never writes. */
++static void
++pm_cam_dump_ldos(void)
++{
++	for (unsigned n = 1; n <= 7; n++) {
++		uint16_t base = (uint16_t)PM8008_LDO_BASE(n);
++		uint8_t vset_lo = 0, vset_hi = 0, mode = 0, enable = 0, status = 0;
++		int r1, r2, r3, r4, r5;
++
++		r1 = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_LB), &vset_lo, 1u);
++		r2 = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_VSET_UB), &vset_hi, 1u);
++		r3 = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_MODE_CTL1), &mode, 1u);
++		r4 = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_ENABLE), &enable, 1u);
++		r5 = pm_read_reg(PM8008_LDO_ADDR, (uint16_t)(base + PM8008_LDO_STATUS1), &status, 1u);
++		if (r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0) {
++			printf("SWEET CAM: probe: l%u no full answer (rc vset_lb=%d, vset_ub=%d, mode=%d, enable=%d, status1=%d)\n",
++			    n, r1, r2, r3, r4, r5);
++			continue;
++		}
++		printf("SWEET CAM: probe: l%u vset=%u mV (0x%02x%02x) mode=0x%02x enable=0x%02x status1=0x%02x (ready=%u, ocp=%u)\n",
++		    n, (unsigned)vset_lo | ((unsigned)vset_hi << 8), (unsigned)vset_hi, (unsigned)vset_lo,
++		    (unsigned)mode, (unsigned)enable, (unsigned)status,
++		    (unsigned)((status >> 7) & 1u), (unsigned)((status >> 5) & 1u));
++	}
++}
++
++/* ---- clocks: GCC camera AHB, titan-top GDSC, the five camcc MCLKs (19.2 MHz from the crystal) -------------- */
++
++static boolean_t
++cam_ahb_up(void)
++{
++	uint32_t v;
++
++	if (cam_ahb_ready) {
++		return TRUE;
++	}
++	v = cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF);
++	if ((v & CAM_CBCR_OFF) == 0u && (v & CAM_CBCR_EN) != 0u) {
++		cam_ahb_ready = TRUE;
++		printf("SWEET CAM: clock: GCC camera AHB CBCR (0xb008)=0x%08x, already on\n", v);
++		return TRUE;
++	}
++	cam_wr32(cam_gcc + CAM_GCC_AHB_CBCR_OFF, v | CAM_CBCR_EN);
++	for (unsigned i = 0; i < 1000; i++) {
++		v = cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF);
++		if ((v & CAM_CBCR_OFF) == 0u && (v & CAM_CBCR_EN) != 0u) {
++			cam_ahb_ready = TRUE;
++			printf("SWEET CAM: clock: GCC camera AHB on (0xb008=0x%08x)\n", v);
++			return TRUE;
++		}
++		delay(1);
++	}
++	printf("SWEET CAM: ERROR GCC camera AHB did not come on (0xb008=0x%08x)\n", v);
++	return FALSE;
++}
++
++static boolean_t
++cam_gdsc_up(void)
++{
++	uint32_t v;
++
++	if (cam_gdsc_ready) {
++		return TRUE;
++	}
++	v = cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR);
++	if ((v & CAM_CBCR_OFF) != 0u || (v & CAM_CBCR_EN) == 0u) {
++		cam_wr32(cam_camcc + CAM_CC_GDSC_CBCR, v | CAM_CBCR_EN);
++		for (unsigned i = 0; i < 1000; i++) {
++			v = cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR);
++			if ((v & CAM_CBCR_OFF) == 0u) {
++				break;
++			}
++			delay(1);
++		}
++		if ((v & CAM_CBCR_OFF) != 0u) {
++			printf("SWEET CAM: ERROR camcc GDSC clock did not come on (0xc16c=0x%08x)\n", v);
++			return FALSE;
++		}
++		printf("SWEET CAM: clock: camcc GDSC clock (0xc16c) on, 0x%08x\n", v);
++	}
++	v = cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR);
++	if ((v & CAM_GDSC_COLLAPSE) == 0u && (v & CAM_GDSC_ON) != 0u) {
++		cam_gdsc_ready = TRUE;
++		printf("SWEET CAM: clock: titan top GDSC already on (0xc144=0x%08x)\n", v);
++		return TRUE;
++	}
++	cam_wr32(cam_camcc + CAM_CC_TITAN_GDSCR, v & ~CAM_GDSC_COLLAPSE);
++	delay(1);
++	for (unsigned i = 0; i < 1000; i++) {
++		if ((cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG) & CAM_GDSC_UP_COMPLETE) != 0u) {
++			cam_gdsc_ready = TRUE;
++			printf("SWEET CAM: clock: titan top GDSC up (0xc144=0x%08x, 0xc148=0x%08x)\n",
++			    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR),
++			    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG));
++			return TRUE;
++		}
++		delay(1);
++	}
++	printf("SWEET CAM: ERROR titan top GDSC did not come up (0xc144=0x%08x, 0xc148=0x%08x)\n",
++	    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR), cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG));
++	return FALSE;
++}
++
++/*
++ * Turn MCLK idx off and restore what this run changed: pinmux back to its saved CFG/IO, branch disabled,
++ * RCG CFG restored and CMD_UPDATE polled.  A pre-on MCLK is somebody else's and is never touched.
++ */
++static void
++cam_mclk_down(unsigned slot, unsigned idx)
++{
++	const struct cam_mclk *m = &cam_mclks[idx];
++	struct cam_mclk_run *st = &cam_mclk_run[idx];
++	uint32_t v;
++
++	if (!st->touched) {
++		return;
++	}
++	if (st->was_on) {
++		printf("SWEET CAM: slot%u %s: MCLK%u pre-on; left as-is (not ours)\n",
++		    slot, cam_slots[slot].name, idx);
++		st->touched = FALSE;
++		st->was_on = FALSE;
++		return;
++	}
++	if (st->pin_touched) {
++		cam_pin_restore_one(m->pin);
++		st->pin_touched = FALSE;
++	}
++	if (st->branch_on) {
++		v = cam_rd32(cam_camcc + m->cbcr) & ~CAM_CBCR_EN;
++		cam_wr32(cam_camcc + m->cbcr, v);
++		for (unsigned i = 0; i < 1000; i++) {
++			if ((cam_rd32(cam_camcc + m->cbcr) & CAM_CBCR_OFF) != 0u) {
++				break;
++			}
++			delay(1);
++		}
++		st->branch_on = FALSE;
++	}
++	if (st->cfg_written) {
++		cam_wr32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF, st->orig_cfg);
++		cam_wr32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF,
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF) | CAM_CMD_UPDATE);
++		for (unsigned i = 0; i < 1000; i++) {
++			if ((cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF) & CAM_CMD_UPDATE) == 0u) {
++				break;
++			}
++			delay(1);
++		}
++		st->cfg_written = FALSE;
++	}
++	printf("SWEET CAM: slot%u %s: mclk MCLK%u off (cbcr@0x%04x=0x%08x, cfg@0x%04x=0x%08x restored; gpio%u cfg restored)\n",
++	    slot, cam_slots[slot].name, idx, m->cbcr, cam_rd32(cam_camcc + m->cbcr),
++	    m->rcg + CAM_CC_MCLK_CFG_OFF, cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF), m->pin);
++	st->touched = FALSE;
++}
++
++/*
++ * Bring MCLK idx up at 19.2 MHz from the crystal (source 0, divider 1, no M/N), following instantnoodle:
++ * save CFG/CBCR; if the branch is already on, log "pre-on, reuse as-is" and touch nothing; otherwise
++ * CFG = (found & ~0x371f) | 1, CMD_UPDATE, poll update clear; CBCR |= 1, poll off clear; then pinmux
++ * gpio -> cam_mclk (fn 1, no pull, 2 mA, OE=0).  Any failure rolls back via cam_mclk_down().
++ */
++static boolean_t
++cam_mclk_up(unsigned slot, unsigned idx)
++{
++	const struct cam_mclk *m = &cam_mclks[idx];
++	struct cam_mclk_run *st = &cam_mclk_run[idx];
++	uint32_t cbcr, cfg, v;
++
++	if (st->touched) {
++		return TRUE;
++	}
++	cbcr = cam_rd32(cam_camcc + m->cbcr);
++	cfg = cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF);
++	if ((cbcr & CAM_CBCR_EN) != 0u && (cbcr & CAM_CBCR_OFF) == 0u) {
++		st->touched = TRUE;
++		st->was_on = TRUE;
++		printf("SWEET CAM: slot%u %s: MCLK%u pre-on (cbcr@0x%04x=0x%08x, cfg=0x%08x), reuse as-is\n",
++		    slot, cam_slots[slot].name, idx, m->cbcr, cbcr, cfg);
++		return TRUE;
++	}
++	st->orig_cfg = cfg;
++	st->orig_cbcr = cbcr;
++	st->touched = TRUE;
++
++	st->cfg_written = TRUE;
++	cam_wr32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF, (cfg & ~0x371fu) | 1u);
++	cam_wr32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF,
++	    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF) | CAM_CMD_UPDATE);
++	for (unsigned i = 0; i < 1000; i++) {
++		if ((cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF) & CAM_CMD_UPDATE) == 0u) {
++			break;
++		}
++		delay(1);
++	}
++	if ((cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF) & CAM_CMD_UPDATE) != 0u) {
++		printf("SWEET CAM: ERROR MCLK%u RCG did not take its configuration (cmd@0x%04x=0x%08x, cfg=0x%08x)\n",
++		    idx, m->rcg, cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF),
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF));
++		cam_mclk_down(slot, idx);
++		return FALSE;
++	}
++
++	st->branch_on = TRUE;
++	cam_wr32(cam_camcc + m->cbcr, cbcr | CAM_CBCR_EN);
++	for (unsigned i = 0; i < 1000; i++) {
++		v = cam_rd32(cam_camcc + m->cbcr);
++		if ((v & CAM_CBCR_OFF) == 0u) {
++			break;
++		}
++		delay(1);
++	}
++	v = cam_rd32(cam_camcc + m->cbcr);
++	if ((v & CAM_CBCR_OFF) != 0u) {
++		printf("SWEET CAM: ERROR MCLK%u branch did not come on (cbcr@0x%04x=0x%08x)\n", idx, m->cbcr, v);
++		cam_mclk_down(slot, idx);
++		return FALSE;
++	}
++
++	st->pin_touched = TRUE;
++	cam_pin_func(m->pin, CAM_CAM_MCLK_FN, CAM_PULL_NONE, 2u);
++	printf("SWEET CAM: slot%u %s: mclk MCLK%u 19.2MHz up (rcg@0x%04x cfg=0x%08x, cbcr@0x%04x=0x%08x, gpio%u mux=cam_mclk)\n",
++	    slot, cam_slots[slot].name, idx, m->rcg, cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF),
++	    m->cbcr, cam_rd32(cam_camcc + m->cbcr), m->pin);
++	return TRUE;
++}
++
++/* ---- RPMh votes and per-slot power sequencing --------------------------------------------------------------- */
++
++/* Vote an ACTIVE rail once.  sweet_rpmh_vreg_enable() has no release path: a vote stays for this boot. */
++static boolean_t
++cam_rpmh_vote(const char *res, unsigned mv, boolean_t *done)
++{
++	int rc;
++
++	if (*done) {
++		return TRUE;
++	}
++	rc = sweet_rpmh_vreg_enable(res, mv);
++	if (rc != 0) {
++		printf("SWEET CAM: ERROR rpmh vote %s=%u mV failed rc=%d (%s)\n", res, mv, rc, cam_rc_text(rc));
++		return FALSE;
++	}
++	*done = TRUE;
++	printf("SWEET CAM: rpmh: %s=%u mV ACTIVE vote ok (kept on; no release API)\n", res, mv);
++	cam_wait_ms(1);
++	return TRUE;
++}
++
++/*
++ * Power-on sequence for slot s at tier (0 = T0, 1 = T1, 2 = T2):
++ *   PM8008 LDO rail(s) -> DVIG0 gpio125 (if the slot needs it) -> T1 ldoa15=1800 -> T2 VAF (ldoc9 / ldoc5).
++ * T0 never votes RPMh.  Order of rails follows the plan's per-slot table; a failure returns FALSE and the
++ * caller's cam_slot_power_off() disables whatever this run already enabled.
++ */
++static boolean_t
++cam_slot_power_on(unsigned s, int tier)
++{
++	const struct cam_slot *cs = &cam_slots[s];
++
++	for (unsigned i = 0; i < 3; i++) {
++		unsigned n = cs->ldo_num[i];
++		int rc;
++
++		if (n == 0u) {
++			continue;
++		}
++		rc = pm_cam_ldo_on(n, cs->ldo_mv[i]);
++		if (rc != 0) {
++			printf("SWEET CAM: ERROR slot%u %s: PM8008 l%u=%u mV failed rc=%d (%s)\n",
++			    s, cs->name, n, cs->ldo_mv[i], rc, cam_rc_text(rc));
++			return FALSE;
++		}
++		printf("SWEET CAM: slot%u %s: power l%u=%u mV on (tier T%d)\n", s, cs->name, n, cs->ldo_mv[i], tier);
++	}
++	if (cs->need_dvig) {
++		cam_pin_gpio_out(CAM_PIN_DVIG0, TRUE, CAM_PULL_NONE, 2u);
++		cam_dvig_on[s] = TRUE;
++		cam_wait_us(250);               /* ramp is 135 us; 250 us leaves margin */
++		printf("SWEET CAM: slot%u %s: power gpio%u (DVIG0 1.1 V) -> high\n", s, cs->name, CAM_PIN_DVIG0);
++	}
++	if (tier >= 1) {
++		if (!cam_rpmh_vote("ldoa15", 1800u, &cam_rpmh_ldoa15_done)) {
++			return FALSE;
++		}
++	}
++	if (tier >= 2) {
++		if (cs->vaf == CAM_VAF_LDOC9) {
++			if (!cam_rpmh_vote("ldoc9", 2800u, &cam_rpmh_ldoc9_done)) {
++				return FALSE;
++			}
++		} else if (cs->vaf == CAM_VAF_LDOC5) {
++			if (!cam_rpmh_vote("ldoc5", 2800u, &cam_rpmh_ldoc5_done)) {
++				return FALSE;
++			}
++		}
++	}
++	return TRUE;
++}
++
++/*
++ * Power slot s down after an attempt: reset low (1 ms), disable the PM8008 LDOs this run enabled (restoring
++ * any pre-existing rail we adjusted), drop DVIG0 if this run raised it, and restore the slot's MCLK.
++ * The reset pin stays a low output until cam_pins_restore_all() puts back every pin's saved CFG/IO.
++ * Returns 0 when every run-enabled LDO was confirmed off, otherwise the first LDO power-off error (the failed
++ * rail keeps enabled_by_us so the caller's final sweep retries it and the summary reports teardown incomplete).
++ */
++static int
++cam_slot_power_off(unsigned s)
++{
++	const struct cam_slot *cs = &cam_slots[s];
++	int first_rc = 0;
++
++	if (cam_reset_asserted[s]) {
++		cam_pin_push_pull(cs->reset_pin, FALSE);
++		cam_wait_ms(1);
++		printf("SWEET CAM: slot%u %s: reset gpio%u -> low (power-down)\n", s, cs->name, cs->reset_pin);
++		cam_reset_asserted[s] = FALSE;
++	}
++	for (int i = 2; i >= 0; i--) {
++		unsigned n = cs->ldo_num[i];
++		int rc;
++
++		if (n != 0u) {
++			rc = pm_cam_ldo_off(n);
++			if (rc != 0 && first_rc == 0) {
++				first_rc = rc;
++			}
++		}
++	}
++	if (cam_dvig_on[s]) {
++		cam_pin_gpio_out(CAM_PIN_DVIG0, FALSE, CAM_PULL_NONE, 2u);
++		cam_dvig_on[s] = FALSE;
++		printf("SWEET CAM: slot%u %s: power gpio%u (DVIG0) -> low\n", s, cs->name, CAM_PIN_DVIG0);
++	}
++	if (cam_mclk_run[cs->mclk_idx].touched) {
++		cam_mclk_down(s, cs->mclk_idx);
++	}
++	if (first_rc != 0) {
++		printf("SWEET CAM: ERROR slot%u %s: power-off incomplete (first rc=%d %s); rail(s) may still be on (final sweep will retry)\n",
++		    s, cs->name, first_rc, cam_rc_text(first_rc));
++	}
++	return first_rc;
++}
++
++/* ---- sensor ID probes (plan section 2.3.5) ------------------------------------------------------------------ */
++
++/*
++ * Probe one register/data combination up to 4 times, 1 ms apart, printing every successful raw read.
++ * accept[] lists the values that count as a hit; chips[a] is the label for accept[a].  An empty accept list
++ * makes this a diagnostic read ("raw only, print, never PASS").  On PASS the result fields are filled in;
++ * raw_out/rc_out always receive the last observation.
++ */
++static boolean_t
++cam_probe_data(unsigned slot, int bus, uint8_t addr, uint16_t reg, unsigned reg_bytes, unsigned n,
++    const uint16_t *accept, unsigned naccept, const char *const *chips, const char *probe_name,
++    boolean_t verbose, struct cam_id_result *res, uint16_t *raw_out, int *rc_out)
++{
++	int last_rc = -EIO;
++	uint16_t last_raw = 0;
++	unsigned used = 0;
++
++	for (unsigned t = 1; t <= CAM_TRIES; t++) {
++		uint8_t b[2] = { 0, 0 };
++		int rc = cam_cci_read(bus, addr, reg, reg_bytes, b, n);
++
++		used = t;
++		if (rc == 0) {
++			uint16_t v = (n == 2u) ? (uint16_t)(((unsigned)b[0] << 8) | (unsigned)b[1]) : (uint16_t)b[0];
++
++			last_raw = v;
++			last_rc = 0;
++			if (verbose) {
++				printf("SWEET CAM: slot%u %s: probe %s addr=0x%02x reg=0x%04x try=%u -> raw=0x%0*x\n",
++				    slot, cam_slots[slot].name, probe_name, (unsigned)addr, (unsigned)reg,
++				    t, (int)(n * 2u), (unsigned)v);
++			}
++			for (unsigned a = 0; a < naccept; a++) {
++				if (v == accept[a]) {
++					res->pass = TRUE;
++					res->bus = (unsigned)bus;
++					res->id = v;
++					res->reg = reg;
++					res->chip = chips[a];
++					res->probe = probe_name;
++					res->tries = t;
++					res->one_byte = (n == 1u) ? TRUE : FALSE;
++					if (raw_out != NULL) {
++						*raw_out = v;
++					}
++					if (rc_out != NULL) {
++						*rc_out = 0;
++					}
++					return TRUE;
++				}
++			}
++		} else {
++			last_rc = rc;
++			last_raw = 0;
++		}
++		if (t < CAM_TRIES) {
++			cam_wait_ms(1);
++		}
++	}
++	if (verbose) {
++		printf("SWEET CAM: slot%u %s: probe %s addr=0x%02x reg=0x%04x failed: rc=%d (%s), last raw=0x%0*x\n",
++		    slot, cam_slots[slot].name, probe_name, (unsigned)addr, (unsigned)reg,
++		    last_rc, cam_rc_text(last_rc), (int)(n * 2u), (unsigned)last_raw);
++	}
++	res->tries = used;
++	res->last_rc = last_rc;
++	res->one_byte = (n == 1u) ? TRUE : FALSE;
++	res->id = last_raw;
++	res->reg = reg;
++	if (raw_out != NULL) {
++		*raw_out = last_raw;
++	}
++	if (rc_out != NULL) {
++		*rc_out = last_rc;
++	}
++	return FALSE;
++}
++
++/*
++ * OV02B10 on slot 4 (plan section 2.3.5).  Probes 1..5 are all run, raw values printed, then judged:
++ *   (2) 8-bit reg 0x03 read 1 byte == 0x2b, or (3) 8-bit reg 0x02 read 2 bytes == 0x002b, or
++ *   (4) 16-bit reg 0x0302 read 1 byte == 0x2b, or (1) reg 0x02 1 byte == 0x00 && (2) == 0x2b.
++ * (2) implies the last condition, so the effective hits are (2), (3), (4).  A single 0x2b at any other
++ * register does not count; all five reads are at the fixed addresses below.  Prefer the 2-byte hit for the
++ * reported id (0x002b); otherwise report the raw 1-byte value with one_byte=TRUE.
++ */
++static boolean_t
++cam_probe_ov02b10(unsigned slot, int bus, boolean_t verbose, struct cam_id_result *res)
++{
++	static const uint16_t acc_03_1b[] = { 0x2b };
++	static const char *const chip_03_1b[] = { "OV02B10 (8-bit reg 0x03)" };
++	static const uint16_t acc_02_2b[] = { 0x002b };
++	static const char *const chip_02_2b[] = { "OV02B10 (8-bit reg 0x02, 2 bytes)" };
++	static const uint16_t acc_0302_1b[] = { 0x2b };
++	static const char *const chip_0302_1b[] = { "OV02B10 (16-bit reg 0x0302)" };
++	struct cam_id_result sub;
++	uint16_t raw[5] = { 0, 0, 0, 0, 0 };
++	int rcs[5] = { 0, 0, 0, 0, 0 };
++	unsigned tries[5] = { 0, 0, 0, 0, 0 };
++	boolean_t hit[5] = { FALSE, FALSE, FALSE, FALSE, FALSE };
++
++	sub.last_rc = -EIO;
++	sub.tries = 0;
++	(void)cam_probe_data(slot, bus, 0x3du, 0x02u, 1u, 1u, NULL, 0u, NULL, "8bit/1B@0x02",
++	    verbose, &sub, &raw[0], &rcs[0]);
++	tries[0] = sub.tries;
++	hit[0] = cam_probe_data(slot, bus, 0x3du, 0x03u, 1u, 1u, acc_03_1b, 1u, chip_03_1b, "8bit-reg/1B-data@0x03",
++	    verbose, &sub, &raw[1], &rcs[1]);
++	tries[1] = sub.tries;
++	hit[1] = cam_probe_data(slot, bus, 0x3du, 0x02u, 1u, 2u, acc_02_2b, 1u, chip_02_2b, "8bit-reg/2B-data@0x02",
++	    verbose, &sub, &raw[2], &rcs[2]);
++	tries[2] = sub.tries;
++	hit[2] = cam_probe_data(slot, bus, 0x3du, 0x0302u, 2u, 1u, acc_0302_1b, 1u, chip_0302_1b,
++	    "16bit-reg/1B-data@0x0302", verbose, &sub, &raw[3], &rcs[3]);
++	tries[3] = sub.tries;
++	(void)cam_probe_data(slot, bus, 0x3du, 0x02u, 1u, 1u, NULL, 0u, NULL, "8bit/1B@0x02(low)",
++	    verbose, &sub, &raw[4], &rcs[4]);
++	tries[4] = sub.tries;
++
++	res->pass = FALSE;
++	res->bus = (unsigned)bus;
++	res->probes = 5u;
++	res->chip = "?";
++	res->probe = "ov02b10";
++	res->reg = 0x02u;
++	res->one_byte = TRUE;
++	if (hit[1] || hit[2] || hit[3]) {
++		res->pass = TRUE;
++		res->chip = "OV02B10";
++		if (hit[2]) {
++			res->id = 0x002bu;
++			res->reg = 0x02u;
++			res->one_byte = FALSE;
++			res->probe = "8bit-reg/2B-data@0x02";
++			res->tries = tries[2];
++		} else if (hit[3]) {
++			res->id = 0x2bu;
++			res->reg = 0x0302u;
++			res->one_byte = TRUE;
++			res->probe = "16bit-reg/1B-data@0x0302";
++			res->tries = tries[3];
++		} else {
++			res->id = 0x2bu;
++			res->reg = 0x03u;
++			res->one_byte = TRUE;
++			res->probe = "8bit-reg/1B-data@0x03";
++			res->tries = tries[1];
++		}
++		return TRUE;
++	}
++	if (verbose) {
++		printf("SWEET CAM: slot%u %s: OV02B10 raw: 0x02/1B=0x%02x(rc=%d) 0x03/1B=0x%02x(rc=%d) 0x02/2B=0x%04x(rc=%d) 0x0302/1B=0x%02x(rc=%d) low/1B=0x%02x(rc=%d)\n",
++		    slot, cam_slots[slot].name, (unsigned)raw[0], rcs[0], (unsigned)raw[1], rcs[1],
++		    (unsigned)raw[2], rcs[2], (unsigned)raw[3], rcs[3], (unsigned)raw[4], rcs[4]);
++	}
++	res->tries = tries[4];
++	res->last_rc = rcs[4] != 0 ? rcs[4] : (rcs[3] != 0 ? rcs[3] : (rcs[2] != 0 ? rcs[2] : (rcs[1] != 0 ? rcs[1] : rcs[0])));
++	res->id = raw[4];
++	return FALSE;
++}
++
++/*
++ * All probes for one slot on one CCI bus.  Slots 0..3 use the 16-bit register probes below; slot 4 goes to
++ * the OV02B10 multi-probe above.  res->probes receives the number of probe variants attempted.
++ */
++static boolean_t
++cam_read_id_on_bus(unsigned slot, int bus, boolean_t verbose, struct cam_id_result *res)
++{
++	static const uint16_t acc_766[] = { 0x0766, 0x0686 };
++	static const char *const chips_766[] = { "IMX766", "IMX686" };
++	static const uint16_t acc_481[] = { 0x0481 };
++	static const char *const chips_481[] = { "IMX481" };
++	static const uint16_t acc_615[] = { 0x0615, 0x0616 };
++	static const char *const chips_615[] = { "IMX615", "IMX616" };
++	static const uint16_t acc_3m5[] = { 0x30d5 };
++	static const char *const chips_3m5[] = { "S5K3M5" };
++	static const uint16_t acc_615_1b_hi[] = { 0x06, 0x15, 0x16 };
++	static const char *const chips_615_1b_hi[] = {
++		"IMX615/616 (1B high byte 0x06)", "IMX615 (1B low byte 0x15)", "IMX616 (1B low byte 0x16)"
++	};
++	static const uint16_t acc_615_1b_17[] = { 0x15, 0x16 };
++	static const char *const chips_615_1b_17[] = { "IMX615 (1B at 0x0017)", "IMX616 (1B at 0x0017)" };
++	uint8_t addr = cam_slots[slot].addr;
++	uint16_t raw = 0;
++	int rc = 0;
++
++	res->pass = FALSE;
++	res->bus = (unsigned)bus;
++	res->id = 0;
++	res->reg = 0;
++	res->chip = "?";
++	res->probe = "?";
++	res->tries = 0;
++	res->probes = 0;
++	res->last_rc = -EIO;
++	res->one_byte = FALSE;
++
++	switch (slot) {
++	case 0u:
++		if (cam_probe_data(slot, bus, addr, 0x0016u, 2u, 2u, acc_766, 2u, chips_766,
++		    "16bit-reg/2B-data@0x0016", verbose, res, &raw, &rc)) {
++			res->probes = 1u;
++			return TRUE;
++		}
++		(void)cam_probe_data(slot, bus, addr, 0x0016u, 2u, 1u, NULL, 0u, NULL,
++		    "16bit-reg/1B-data@0x0016", verbose, res, &raw, &rc);
++		res->probes = 2u;
++		res->last_rc = rc;
++		res->id = raw;
++		res->reg = 0x0016u;
++		res->one_byte = TRUE;
++		return FALSE;
++	case 1u:
++		if (cam_probe_data(slot, bus, addr, 0x0016u, 2u, 2u, acc_481, 1u, chips_481,
++		    "16bit-reg/2B-data@0x0016", verbose, res, &raw, &rc)) {
++			res->probes = 1u;
++			return TRUE;
++		}
++		res->probes = 1u;
++		return FALSE;
++	case 2u:
++		if (cam_probe_data(slot, bus, addr, 0x0016u, 2u, 2u, acc_615, 2u, chips_615,
++		    "16bit-reg/2B-data@0x0016", verbose, res, &raw, &rc)) {
++			res->probes = 1u;
++			return TRUE;
++		}
++		if (cam_probe_data(slot, bus, addr, 0x0016u, 2u, 1u, acc_615_1b_hi, 3u, chips_615_1b_hi,
++		    "16bit-reg/1B-data@0x0016", verbose, res, &raw, &rc)) {
++			res->probes = 2u;
++			return TRUE;
++		}
++		if (cam_probe_data(slot, bus, addr, 0x0017u, 2u, 1u, acc_615_1b_17, 2u, chips_615_1b_17,
++		    "16bit-reg/1B-data@0x0017", verbose, res, &raw, &rc)) {
++			res->probes = 3u;
++			return TRUE;
++		}
++		res->probes = 3u;
++		return FALSE;
++	case 3u:
++		if (cam_probe_data(slot, bus, addr, 0x0000u, 2u, 2u, acc_3m5, 1u, chips_3m5,
++		    "16bit-reg/2B-data@0x0000", verbose, res, &raw, &rc)) {
++			res->probes = 1u;
++			return TRUE;
++		}
++		(void)cam_probe_data(slot, bus, addr, 0x0000u, 2u, 1u, NULL, 0u, NULL,
++		    "16bit-reg/1B-data@0x0000", verbose, res, &raw, &rc);
++		res->probes = 2u;
++		res->last_rc = rc;
++		res->id = raw;
++		res->reg = 0x0000u;
++		res->one_byte = TRUE;
++		return FALSE;
++	case 4u:
++		return cam_probe_ov02b10(slot, bus, verbose, res);
++	default:
++		return FALSE;
++	}
++}
++
++/*
++ * Bus order for a slot.  Forced sweetcam_bus wins (one bus only).  Otherwise the sensor's own primary bus
++ * comes first; with sweetcam_scan=1 the remaining groups follow, and for slot 2 the plan's order is
++ * {1, 3, 0, 2} so the parent-CCI/group-1 candidate (bus 3) is tried right after its own property (bus 1).
++ */
++static unsigned
++cam_slot_bus_order(unsigned slot, int order[4])
++{
++	unsigned n = 0;
++	int primary = (int)cam_slots[slot].bus_primary;
++
++	if (cam_bus >= 0) {
++		order[0] = cam_bus;
++		return 1u;
++	}
++	order[n++] = primary;
++	if (cam_scan == 0) {
++		return n;
++	}
++	if (slot == 2u) {
++		order[n++] = 3;
++		order[n++] = 0;
++		order[n++] = 2;
++	} else {
++		for (int b = 0; b < 4; b++) {
++			if (b != primary) {
++				order[n++] = b;
++			}
++		}
++	}
++	return n;
++}
++
++/* sweetcam_dump=1 fallback for slot 4: read OV02B10 registers 0x00..0x0f, 8-bit address, 16 reads max. */
++static void
++cam_ov_dump(int bus, unsigned slot)
++{
++	printf("SWEET CAM: slot%u %s: sweetcam_dump=1: OV02B10 regs 0x00..0x0f on bus=%d (8-bit reg addr, 1 byte each)\n",
++	    slot, cam_slots[slot].name, bus);
++	for (unsigned reg = 0; reg < 16u; reg++) {
++		uint8_t v = 0;
++		int rc = cam_cci_read(bus, cam_slots[slot].addr, (uint16_t)reg, 1u, &v, 1u);
++
++		if (rc == 0) {
++			printf("SWEET CAM: slot%u %s: dump reg 0x%02x = 0x%02x\n", slot, cam_slots[slot].name,
++			    reg, (unsigned)v);
++		} else {
++			printf("SWEET CAM: slot%u %s: dump reg 0x%02x rc=%d (%s)\n", slot, cam_slots[slot].name,
++			    reg, rc, cam_rc_text(rc));
++		}
++	}
++}
++
++/* Try every bus in cam_slot_bus_order() until one yields a known ID.  Returns TRUE on PASS. */
++static boolean_t
++cam_slot_identify(unsigned slot, const struct cam_slot *cs, boolean_t verbose, struct cam_id_result *res)
++{
++	int order[4];
++	unsigned count = cam_slot_bus_order(slot, order);
++	struct cam_id_result last;
++	boolean_t have_last = FALSE;
++
++	for (unsigned i = 0; i < count; i++) {
++		int bus = order[i];
++		struct cam_id_result r;
++
++		if (verbose) {
++			printf("SWEET CAM: slot%u %s: ID probe bus=%d (SDA=gpio%u, SCL=gpio%u) addr=0x%02x\n",
++			    slot, cs->name, bus, cam_cci_io[bus].sda, cam_cci_io[bus].scl, (unsigned)cs->addr);
++		}
++		if (cam_read_id_on_bus(slot, bus, verbose, &r)) {
++			*res = r;
++			return TRUE;
++		}
++		last = r;
++		have_last = TRUE;
++		if (verbose) {
++			printf("SWEET CAM: slot%u %s: bus=%d no ID (rc=%d %s, probes=%u, last raw=0x%0*x)\n",
++			    slot, cs->name, bus, r.last_rc, cam_rc_text(r.last_rc), r.probes,
++			    r.one_byte ? 2 : 4, (unsigned)r.id);
++		}
++		cam_wait_ms(1);
++	}
++	if (have_last) {
++		*res = last;
++	} else {
++		res->pass = FALSE;
++		res->last_rc = -EIO;
++		res->probes = 0;
++		res->tries = 0;
++		res->id = 0;
++		res->one_byte = FALSE;
++		res->bus = (unsigned)cs->bus_primary;
++	}
++	if (cam_dump != 0 && slot == 4u && count != 0u) {
++		cam_ov_dump(order[count - 1u], slot);
++	}
++	return FALSE;
++}
++
++/* ---- mode 1: look (read-only MMIO) -------------------------------------------------------------------------- */
++
++/* Map the four pages C1 needs.  Mapping itself is the only side effect; every accessor below is a read. */
++static boolean_t
++cam_map_all(void)
++{
++	cam_tlmm_north = ml_io_map((vm_offset_t)CAM_TLMM_NORTH_PHYS, CAM_TLMM_TILE_SIZE);
++	cam_tlmm_south = ml_io_map((vm_offset_t)CAM_TLMM_SOUTH_PHYS, CAM_TLMM_TILE_SIZE);
++	cam_camcc = ml_io_map((vm_offset_t)CAM_CC_PHYS, CAM_CC_SIZE);
++	cam_gcc = ml_io_map((vm_offset_t)CAM_GCC_AHB_PHYS, CAM_GCC_AHB_SIZE);
++	if (cam_tlmm_north == 0 || cam_tlmm_south == 0 || cam_camcc == 0 || cam_gcc == 0) {
++		printf("SWEET CAM: ERROR ml_io_map failed: north=%#llx south=%#llx camcc=%#llx gcc=%#llx (is 0191 16 MB io_map in this kernel?)\n",
++		    (unsigned long long)cam_tlmm_north, (unsigned long long)cam_tlmm_south,
++		    (unsigned long long)cam_camcc, (unsigned long long)cam_gcc);
++		cam_tlmm_north = 0;
++		cam_tlmm_south = 0;
++		cam_camcc = 0;
++		cam_gcc = 0;
++		return FALSE;
++	}
++	return TRUE;
++}
++
++static void
++cam_pin_dump(unsigned pin)
++{
++	vm_offset_t base = cam_pin_phys(pin);
++	int tile = cam_pin_tile(pin);
++	uint32_t cfg, io;
++	unsigned fn, pull, drive, oe, in;
++
++	if (base == 0 || tile < 0) {
++		printf("SWEET CAM: look: pin=%u tile=UNKNOWN (not in the camera pin table)\n", pin);
++		return;
++	}
++	cfg = cam_rd32(base);
++	io = cam_rd32(base + 4u);
++	fn = (cfg >> 2) & 0xfu;
++	pull = cfg & 3u;
++	drive = (cfg >> 6) & 7u;
++	oe = (cfg >> 9) & 1u;
++	in = io & 1u;
++	printf("SWEET CAM: look: pin=%u(%s) tile=%s addr=%#llx cfg=0x%08x io=0x%08x (fn=%u, pull=%u, drv=%umA, oe=%u, in=%u)\n",
++	    pin, cam_pin_role(pin), cam_pin_tile_name(tile), (unsigned long long)base, cfg, io,
++	    fn, pull, (drive + 1u) * 2u, oe, in);
++}
++
++/*
++ * Mode 1 output: GCC camera AHB, the three camcc GDSC/TITAN registers, all five MCLK RCG/CBCR groups, and all
++ * 22 camera pins with CFG/IO decoded.  No I2C, no writes (the call graph of this path reaches only
++ * cam_map_all(), cam_rd32() and printf()).
++ */
++static void
++cam_look_dump(void)
++{
++	if (!cam_map_all()) {
++		return;
++	}
++	printf("SWEET CAM: look: read-only MMIO dump; sweetcam_pmic=%d; no I2C, no register writes\n", cam_pmic);
++	printf("SWEET CAM: look: GCC_CAMERA_AHB_CBCR (0x0010b008) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
++	    cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF),
++	    (unsigned)(cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) & 1u),
++	    (unsigned)((cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) >> 31) & 1u));
++	printf("SWEET CAM: look: camcc CAM_CC_GDSC_CBCR (0xc16c) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
++	    cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR),
++	    (unsigned)(cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR) & 1u),
++	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR) >> 31) & 1u));
++	printf("SWEET CAM: look: camcc TITAN_TOP_GDSCR (0xc144) = 0x%08x (bit0 collapse=%u, bit31 on=%u)\n",
++	    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR),
++	    (unsigned)(cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR) & 1u),
++	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR) >> 31) & 1u));
++	printf("SWEET CAM: look: camcc TITAN_TOP_GDSC_CFG (0xc148) = 0x%08x (bit16 up=%u)\n",
++	    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG),
++	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG) >> 16) & 1u));
++	for (unsigned i = 0; i < 5u; i++) {
++		const struct cam_mclk *m = &cam_mclks[i];
++
++		printf("SWEET CAM: look: MCLK%u rcg@0x%04x cmd=0x%08x cfg=0x%08x m=0x%08x n=0x%08x d=0x%08x cbcr@0x%04x=0x%08x\n",
++		    i, m->rcg,
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF),
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CFG_OFF),
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_M_OFF),
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_N_OFF),
++		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_D_OFF),
++		    m->cbcr, cam_rd32(cam_camcc + m->cbcr));
++	}
++	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
++		cam_pin_dump(cam_all_pins[i]);
++	}
++	printf("SWEET CAM: look: DONE: %u pins, 5 MCLK groups, GCC+camcc read; nothing written, no I2C\n",
++	    (unsigned)CAM_PIN_COUNT);
++}
++
++/* ---- mode 2: probe (read-only bit-bang + current-state IDs) -------------------------------------------------- */
++
++/*
++ * Mode 2 never powers anything: it bit-bangs only the wires (PM8008 on gpio115/116, the CCI groups on
++ * 101..108), reads PM8008 REVID / chip enable / LDO1..7 state and attempts one ID read per slot on its nominal
++ * (or forced) bus.  All 22 pins are saved first and restored at the end.  This path calls no pm_write_reg(),
++ * no clock register write and no RPMh API.
++ */
++static void
++cam_probe_dump(void)
++{
++	uint8_t revid[4] = { 0, 0, 0, 0 };
++	unsigned tried = 0, passed = 0;
++	int rc;
++
++	if (!cam_map_all()) {
++		return;
++	}
++	cam_pins_save_all();
++	printf("SWEET CAM: probe: read-only PM8008/LDO state and current-state IDs; no PMIC writes, no clocks, no reset\n");
++
++	rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_REVID, revid, 4u);
++	if (rc != 0) {
++		printf("SWEET CAM: probe: PM8008 REVID (0x08:0x0100) no answer rc=%d (%s); EN gpio112 may be low; needs sweetcam=3 + sweetcam_pmic=1 to power it\n",
++		    rc, cam_rc_text(rc));
++	} else {
++		uint8_t enable = 0;
++
++		printf("SWEET CAM: probe: PM8008 REVID=0x%02x%02x%02x%02x\n",
++		    (unsigned)revid[0], (unsigned)revid[1], (unsigned)revid[2], (unsigned)revid[3]);
++		rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_CHIP_ENABLE, &enable, 1u);
++		if (rc == 0) {
++			printf("SWEET CAM: probe: PM8008 chip_enable=0x%02x\n", (unsigned)enable);
++		} else {
++			printf("SWEET CAM: probe: PM8008 chip_enable read rc=%d (%s)\n", rc, cam_rc_text(rc));
++		}
++		pm_cam_dump_ldos();
++	}
++
++	/* Release the PM8008 wires (EN, SDA, SCL) to their pre-run state before probing the sensor buses. */
++	cam_pin_restore_one(CAM_PIN_PM_EN);
++	cam_pin_restore_one(CAM_PIN_PM_SDA);
++	cam_pin_restore_one(CAM_PIN_PM_SCL);
++
++	for (unsigned k = 0; k < 5u; k++) {
++		unsigned s = cam_slot_order[k];
++		const struct cam_slot *cs = &cam_slots[s];
++		struct cam_id_result r;
++		int bus;
++
++		if (cam_slot >= 0 && (unsigned)cam_slot != s) {
++			continue;
++		}
++		bus = cam_bus >= 0 ? cam_bus : (int)cs->bus_primary;
++		tried++;
++		if (cam_read_id_on_bus(s, bus, FALSE, &r)) {
++			passed++;
++			printf("SWEET CAM: probe: slot%u %s current-state ID on bus=%d: PASS raw=0x%0*x (%s) reg=0x%04x probe=%s tries=%u\n",
++			    s, cs->name, bus, r.one_byte ? 2 : 4, (unsigned)r.id, r.chip, (unsigned)r.reg,
++			    r.probe, r.tries);
++		} else {
++			printf("SWEET CAM: probe: slot%u %s current-state ID on bus=%d: FAIL rc=%d (%s), probes=%u, last raw=0x%0*x\n",
++			    s, cs->name, bus, r.last_rc, cam_rc_text(r.last_rc), r.probes,
++			    r.one_byte ? 2 : 4, (unsigned)r.id);
++		}
++	}
++	cam_pins_restore_all();
++	printf("SWEET CAM: probe: DONE current-state IDs pass=%u/%u (read-only; pins restored)\n", passed, tried);
++}
++
++/* ---- mode 3: C1 ID run -------------------------------------------------------------------------------------- */
++
++/* Start-of-run state reset (the thread runs once, but explicit init keeps the state machine obvious). */
++static void
++cam_runtime_reset(void)
++{
++	for (unsigned i = 0; i < 8u; i++) {
++		cam_ldo_run[i].enabled_by_us = FALSE;
++		cam_ldo_run[i].pre_on = FALSE;
++	}
++	for (unsigned i = 0; i < 5u; i++) {
++		cam_mclk_run[i].touched = FALSE;
++		cam_mclk_run[i].was_on = FALSE;
++		cam_mclk_run[i].cfg_written = FALSE;
++		cam_mclk_run[i].branch_on = FALSE;
++		cam_mclk_run[i].pin_touched = FALSE;
++		cam_mclk_run[i].orig_cfg = 0;
++		cam_mclk_run[i].orig_cbcr = 0;
++		cam_reset_asserted[i] = FALSE;
++		cam_dvig_on[i] = FALSE;
++		cam_attempted[i] = FALSE;
++		cam_result_tier[i] = -1;
++		cam_results[i].pass = FALSE;
++		cam_results[i].id = 0;
++		cam_results[i].one_byte = FALSE;
++		cam_results[i].tries = 0;
++		cam_results[i].probes = 0;
++		cam_results[i].last_rc = -EIO;
++		cam_results[i].bus = 0;
++		cam_results[i].reg = 0;
++		cam_results[i].chip = "?";
++		cam_results[i].probe = "?";
++	}
++	cam_tier_reached = 0;
++	cam_ahb_ready = FALSE;
++	cam_gdsc_ready = FALSE;
++	cam_rpmh_ldoa15_done = FALSE;
++	cam_rpmh_ldoc5_done = FALSE;
++	cam_rpmh_ldoc9_done = FALSE;
++	cam_chip_en_orig = 0;
++	cam_chip_en_changed = FALSE;
++	cam_pins_are_saved = FALSE;
++}
++
++/* One slot: clocks up -> reset low -> tiers (power on, reset high, ID read, reset low on retry) -> power off. */
++static void
++cam_run_slot(unsigned s)
++{
++	const struct cam_slot *cs = &cam_slots[s];
++	struct cam_id_result res;
++	boolean_t ok = FALSE;
++	int start_tier, tier;
++	unsigned reset_pin = cs->reset_pin;
++
++	res.pass = FALSE;
++	res.bus = (unsigned)cs->bus_primary;
++	res.id = 0;
++	res.reg = 0;
++	res.chip = "?";
++	res.probe = "?";
++	res.tries = 0;
++	res.probes = 0;
++	res.last_rc = -EIO;
++	res.one_byte = FALSE;
++
++	printf("SWEET CAM: slot%u %s: begin addr=0x%02x bus_primary=%u reset=gpio%u mclk=MCLK%u phy=%u\n",
++	    s, cs->name, (unsigned)cs->addr, (unsigned)cs->bus_primary, reset_pin, (unsigned)cs->mclk_idx,
++	    (unsigned)cs->phy);
++
++	if (!cam_ahb_up()) {
++		printf("SWEET CAM: slot%u %s: FAIL: GCC camera AHB not up\n", s, cs->name);
++		cam_results[s] = res;
++		return;
++	}
++	if (!cam_gdsc_up()) {
++		printf("SWEET CAM: slot%u %s: FAIL: titan top GDSC not up\n", s, cs->name);
++		cam_results[s] = res;
++		return;
++	}
++	if (!cam_mclk_up(s, cs->mclk_idx)) {
++		printf("SWEET CAM: slot%u %s: FAIL: MCLK%u not up; reset not released\n", s, cs->name,
++		    (unsigned)cs->mclk_idx);
++		cam_results[s] = res;
++		return;
++	}
++
++	cam_pin_push_pull(reset_pin, FALSE);
++	cam_reset_asserted[s] = TRUE;
++	printf("SWEET CAM: slot%u %s: reset gpio%u -> low (asserted)\n", s, cs->name, reset_pin);
++	cam_wait_ms(1);
++
++	if (cam_rpmh_mode == 0) {
++		start_tier = 0;
++	} else if (cam_rpmh_mode == 2) {
++		start_tier = 2;
++	} else {
++		start_tier = cam_tier_reached;
++	}
++	if (start_tier < 0) {
++		start_tier = 0;
++	}
++	if (start_tier > 2) {
++		start_tier = 2;
++	}
++
++	for (tier = start_tier; tier <= 2; tier++) {
++		if (tier > start_tier && cam_rpmh_mode != 1) {
++			break;
++		}
++		printf("SWEET CAM: slot%u %s: tier=T%d%s\n", s, cs->name, tier, tier > start_tier ? " (retry)" : "");
++		if (!cam_slot_power_on(s, tier)) {
++			printf("SWEET CAM: ERROR slot%u %s: power-on failed at tier T%d\n", s, cs->name, tier);
++			break;
++		}
++		cam_wait_us(200);               /* rails settled before the clock/reset release */
++		cam_pin_push_pull(reset_pin, TRUE);
++		printf("SWEET CAM: slot%u %s: reset gpio%u -> high (released)\n", s, cs->name, reset_pin);
++		if (cam_delay_ms > 0) {
++			cam_wait_ms((unsigned)cam_delay_ms);
++		}
++		ok = cam_slot_identify(s, cs, TRUE, &res);
++		if (ok) {
++			cam_result_tier[s] = tier;
++			if (tier > cam_tier_reached) {
++				cam_tier_reached = tier;        /* later slots start at this tier */
++			}
++			break;
++		}
++		printf("SWEET CAM: slot%u %s: no ID at tier T%d (last rc=%d %s)\n", s, cs->name, tier,
++		    res.last_rc, cam_rc_text(res.last_rc));
++		cam_pin_push_pull(reset_pin, FALSE);
++		cam_wait_ms(1);
++	}
++
++	cam_results[s] = res;
++	if (ok) {
++		printf("SWEET CAM: slot%u %s: PASS chip=0x%0*x (%s) at 0x%02x reg 0x%04x bus=%u probe=%s; tries=%u; tier=T%d\n",
++		    s, cs->name, res.one_byte ? 2 : 4, (unsigned)res.id, res.chip, (unsigned)cs->addr,
++		    (unsigned)res.reg, res.bus, res.probe, res.tries, cam_result_tier[s]);
++	} else {
++		printf("SWEET CAM: slot%u %s: FAIL: probes=%u, last rc=%d (%s), last raw=0x%0*x, tries=%u\n",
++		    s, cs->name, res.probes, res.last_rc, cam_rc_text(res.last_rc),
++		    res.one_byte ? 2 : 4, (unsigned)res.id, res.tries);
++	}
++
++	if (cam_nopd) {
++		printf("SWEET CAM: WARNING sweetcam_nopd=1: leaving slot%u %s %s (no reset-low, no rail-off, no MCLK-off)\n",
++		    s, cs->name, ok ? "powered" : "as-is");
++	} else {
++		(void)cam_slot_power_off(s);
++	}
++}
++
++static void
++cam_print_summary(unsigned total, unsigned pass, unsigned fail, boolean_t teardown_ok)
++{
++	printf("SWEET CAM: C1 RESULT: %u/%u PASS; ids:", pass, total);
++	for (unsigned i = 0; i < 5u; i++) {
++		unsigned s = cam_slot_order[i];
++		const struct cam_id_result *r = &cam_results[s];
++
++		if (!cam_attempted[s]) {
++			continue;
++		}
++		if (r->pass) {
++			if (r->one_byte) {
++				printf(" s%u=0x%02x(1B)", s, (unsigned)r->id);
++			} else {
++				printf(" s%u=0x%04x", s, (unsigned)r->id);
++			}
++		} else {
++			printf(" s%u=FAIL(rc=%d)", s, r->last_rc);
++		}
++	}
++	if (!cam_nopd && !teardown_ok) {
++		printf(" teardown=INCOMPLETE");
++	}
++	printf("\n");
++	printf("SWEET CAM: DONE pass=%u/%u fail=%u\n", pass, total, fail);
++	if (cam_nopd) {
++		printf("SWEET CAM: teardown: skipped (sweetcam_nopd=1; rails/MCLK/reset/pinmux left as-is)\n");
++	} else if (teardown_ok) {
++		printf("SWEET CAM: teardown: complete (run-enabled LDOs confirmed off, chip_enable restored, pins restored)\n");
++	} else {
++		printf("SWEET CAM: ERROR teardown incomplete: rails and/or chip_enable may still be on; do not trust the power state\n");
++	}
++}
++
++static void
++cam_run_mode3(void)
++{
++	unsigned total = 0, pass = 0, fail = 0;
++	boolean_t teardown_ok = TRUE;
++
++	cam_runtime_reset();
++	if (!cam_map_all()) {
++		printf("SWEET CAM: ERROR MMIO map failed; C1 ID run aborted before any write\n");
++		return;
++	}
++	cam_pins_save_all();
++
++	/* PM8008 EN (gpio112) high before the chip is addressed; saved CFG/IO restores it at teardown. */
++	cam_pin_gpio_out(CAM_PIN_PM_EN, TRUE, CAM_PULL_UP, 2u);
++	cam_wait_us(200);
++	printf("SWEET CAM: PM8008 EN gpio%u -> high (pull-up, 2 mA)\n", CAM_PIN_PM_EN);
++
++	if (!pm_cam_chip_enable()) {
++		printf("SWEET CAM: ERROR PM8008 not reachable; no slot was powered; restoring pins\n");
++		if (!cam_restore_chip_enable()) {
++			printf("SWEET CAM: ERROR teardown incomplete: PM8008 chip_enable bit0 may still be 1; no slot was powered\n");
++		}
++		cam_pins_restore_all();
++		return;
++	}
++
++	for (unsigned i = 0; i < 5u; i++) {
++		unsigned s = cam_slot_order[i];
++
++		if (cam_slot >= 0 && (unsigned)cam_slot != s) {
++			continue;
++		}
++		total++;
++		cam_attempted[s] = TRUE;
++		cam_run_slot(s);
++		if (cam_results[s].pass) {
++			pass++;
++		} else {
++			fail++;
++			if (!cam_scan) {
++				break;          /* plan 2.3.6: sweetcam_scan=0 stops after the first failed slot */
++			}
++		}
++	}
++
++	if (cam_nopd) {
++		printf("SWEET CAM: WARNING sweetcam_nopd=1: leaving rails/MCLK/reset/pinmux as they are (debug only; do not leave unattended)\n");
++	} else {
++		boolean_t rails_ok;
++		boolean_t chip_ok;
++
++		/*
++		 * A rail whose slot-level power-off failed keeps enabled_by_us set, so the final sweep retries it (up to
++		 * CAM_LDO_SWEEP_TRIES passes) before the chip enable is restored and the pins are put back.
++		 */
++		rails_ok = cam_ldo_final_sweep();
++		chip_ok = cam_restore_chip_enable();
++		cam_pins_restore_all();
++		teardown_ok = rails_ok && chip_ok;
++		if (!teardown_ok) {
++			printf("SWEET CAM: ERROR teardown incomplete: rails and/or chip_enable may still be on; do not trust the power state\n");
++		}
++	}
++	cam_print_summary(total, pass, fail, teardown_ok);
++}
++
++/* ---- thread, boot-arg parsing and the sweet_cam_init() entry point ------------------------------------------ */
++
++static void
++sweet_cam_thread(__unused void *unused, __unused wait_result_t result)
++{
++	if (cam_mode == 1) {
++		cam_look_dump();
++	} else if (cam_mode == 2) {
++		if (cam_noi2c != 0) {
++			printf("SWEET CAM: probe: sweetcam_noi2c=1; skipping all I2C (register look only)\n");
++			cam_look_dump();
++		} else {
++			cam_probe_dump();
++		}
++	} else if (cam_mode == 3) {
++		cam_run_mode3();
++	}
++	(void)thread_terminate(current_thread());
++}
++
++/*
++ * Called from sweet_ufs.c's mount path right after sweet_haptic_init().
++ *
++ * No sweetcam= argument (or sweetcam=0): returns at once -- no log, no map, no thread, no register access.
++ * Modes 1/2: prints one mode line, starts the "sweet-cam" kernel thread and returns.
++ * Mode 3 without sweetcam_pmic=1: prints the mode line and the refusal, returns without a thread, so no
++ * mapping, pin change, PM8008 write, clock write or RPMh vote can happen.  The sweetcam_pmic flag is the
++ * single authorization gate for the C1b power/clock/PMIC path.
++ */
++void
++sweet_cam_init(void)
++{
++	thread_t thread;
++
++	cam_mode = 0;
++	if (!PE_parse_boot_argn("sweetcam", &cam_mode, sizeof(cam_mode)) || cam_mode == 0) {
++		return;
++	}
++	if (cam_mode < 1 || cam_mode > 3) {
++		printf("SWEET CAM: ERROR invalid sweetcam=%d (expected 0..3); nothing done\n", cam_mode);
++		return;
++	}
++
++	cam_pmic = 0;
++	cam_slot = -1;
++	cam_bus = -1;
++	cam_scan = 1;
++	cam_rpmh_mode = 1;
++	cam_delay_ms = 20;
++	cam_nopd = 0;
++	cam_noi2c = 0;
++	cam_dump = 0;
++	(void)PE_parse_boot_argn("sweetcam_pmic", &cam_pmic, sizeof(cam_pmic));
++	(void)PE_parse_boot_argn("sweetcam_slot", &cam_slot, sizeof(cam_slot));
++	(void)PE_parse_boot_argn("sweetcam_bus", &cam_bus, sizeof(cam_bus));
++	(void)PE_parse_boot_argn("sweetcam_scan", &cam_scan, sizeof(cam_scan));
++	(void)PE_parse_boot_argn("sweetcam_rpmh", &cam_rpmh_mode, sizeof(cam_rpmh_mode));
++	(void)PE_parse_boot_argn("sweetcam_delay", &cam_delay_ms, sizeof(cam_delay_ms));
++	(void)PE_parse_boot_argn("sweetcam_nopd", &cam_nopd, sizeof(cam_nopd));
++	(void)PE_parse_boot_argn("sweetcam_noi2c", &cam_noi2c, sizeof(cam_noi2c));
++	(void)PE_parse_boot_argn("sweetcam_dump", &cam_dump, sizeof(cam_dump));
++
++	printf("SWEET CAM: mode=%d slot=%d bus=%d scan=%d pmic=%d rpmh=%d delay=%d nopd=%d noi2c=%d dump=%d\n",
++	    cam_mode, cam_slot, cam_bus, cam_scan, cam_pmic, cam_rpmh_mode, cam_delay_ms, cam_nopd,
++	    cam_noi2c, cam_dump);
++
++	/* Authorization gate: before any validation, thread, map or write.  Must be exactly sweetcam_pmic=1. */
++	if (cam_mode == 3 && cam_pmic != 1) {
++		printf("SWEET CAM: refused: sweetcam=3 needs sweetcam_pmic=1 (PMIC/PM8008 writes not authorized); run sweetcam=1/2 for read-only\n");
++		return;
++	}
++
++	if (cam_slot < -1 || cam_slot > 4) {
++		printf("SWEET CAM: ERROR invalid sweetcam_slot=%d (expected -1 or 0..4); nothing done\n", cam_slot);
++		return;
++	}
++	if (cam_bus < -1 || cam_bus > 3) {
++		printf("SWEET CAM: ERROR invalid sweetcam_bus=%d (expected -1 or 0..3); nothing done\n", cam_bus);
++		return;
++	}
++	if (cam_rpmh_mode < 0 || cam_rpmh_mode > 2) {
++		printf("SWEET CAM: ERROR invalid sweetcam_rpmh=%d (expected 0..2); nothing done\n", cam_rpmh_mode);
++		return;
++	}
++	if (cam_delay_ms < 0) {
++		cam_delay_ms = 0;
++	}
++	if (cam_delay_ms > 5000) {
++		printf("SWEET CAM: sweetcam_delay=%d clamped to 5000 ms\n", cam_delay_ms);
++		cam_delay_ms = 5000;
++	}
++	cam_scan = cam_scan != 0 ? 1 : 0;
++	cam_nopd = cam_nopd != 0 ? 1 : 0;
++	cam_noi2c = cam_noi2c != 0 ? 1 : 0;
++	cam_dump = cam_dump != 0 ? 1 : 0;
++
++	if (kernel_thread_start(sweet_cam_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "sweet-cam");
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET CAM: ERROR kernel_thread_start failed; mode=%d not executed\n", cam_mode);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 88a8590..2a32b5f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -58,6 +58,7 @@ extern void sweet_audio_init(void);
+ extern void sweet_wifi_init(void);
+ extern void sweet_bt_init(void);
+ extern void sweet_haptic_init(void);
++extern void sweet_cam_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -676,6 +677,10 @@ sweet_ufs_init(void)
+ 	 * /dev/hakios-haptic early, then brings AW8697 up in its own thread.
+ 	 * Without sweetht= it returns before mapping anything. */
+ 	sweet_haptic_init();
++	/* C1 camera identification (after 0192; boot-args sweetcam=0..3, default off): after haptic.
++	 * With no sweetcam= argument it logs nothing and touches nothing; mode 3 additionally
++	 * requires sweetcam_pmic=1. See notes/M13-camera-c1-plan.md. */
++	sweet_cam_init();
+ 	return 0;
+ }
+ 

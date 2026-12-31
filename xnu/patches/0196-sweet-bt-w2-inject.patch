@@ -1,0 +1,167 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -36,6 +36,7 @@
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+ #include <security/mac_policy.h>
++#include <pexpert/pexpert.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+ void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
+@@ -443,6 +444,51 @@
+ 
+ static mac_policy_handle_t sweet_amfi_mac_handle;
+ 
++/*
++ * dyld asks AMFI what it may do for the process it starts (mac_syscall("AMFI",
++ * 0x5a, { flags in, pointer to flags out }), amfi_check_dyld_policy_self()).
++ * With no policy of that name it gets ENOPOLICY and, on iOS, allows nothing:
++ * DYLD_INSERT_LIBRARIES is ignored. With boot-arg sweetinject set (the
++ * programs kern_exec.c starts with a library inserted) this answers
++ * everything allowed, as HackiOS's AMFI stand-in does (kern_minimac.c);
++ * without it, and for every other request, ENOPOLICY as before.
++ */
++#define AMFI_SYSCALL_CHECK_DYLD_POLICY  0x5a
++#define AMFI_DYLD_OUTPUT_ALLOW_ALL      0xffULL
++
++static int
++sweet_amfi_dyld_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	struct {
++		uint64_t input_flags;
++		user_addr_t output_flags;
++	} args;
++	uint64_t flags = AMFI_DYLD_OUTPUT_ALLOW_ALL;
++	char inject[8];
++	int error;
++
++	if (call != AMFI_SYSCALL_CHECK_DYLD_POLICY || !PE_parse_boot_argn("sweetinject", inject, sizeof(inject))) {
++		return ENOPOLICY;
++	}
++	error = copyin(arg, &args, sizeof(args));
++	if (error == 0) {
++		error = copyout(&flags, args.output_flags, sizeof(flags));
++	}
++	return error;
++}
++
++static const struct mac_policy_ops sweet_amfi_dyld_ops = {
++	.mpo_policy_syscall = sweet_amfi_dyld_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_dyld_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "SWEET dyld policy (AMFI's name, request 0x5a only)",
++	.mpc_ops = &sweet_amfi_dyld_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_dyld_handle;
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -455,5 +501,7 @@
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_amfi_dyld_conf, &sweet_amfi_dyld_handle, NULL);
++	printf("SWEET AMFI: dyld policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5578,6 +5578,65 @@
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET: boot-arg sweetinject=LIBRARY:NAME[,NAME...][;LIBRARY:NAME[,NAME...]]...
++ * -- every program whose file name is one of the NAMEs is started with
++ * DYLD_INSERT_LIBRARIES=LIBRARY (that group's library) in its environment, so
++ * one boot inserts the CoreAnimation bridge into backboardd and libsweet-bt
++ * into bluetoothd,BlueTool at once; the first group that names a program wins.
++ * launchd drops DYLD_ variables from job descriptions, so the kernel adds this
++ * one; dyld honours it because sweet_amfi.c's "AMFI" policy allows it while
++ * sweetinject is set. After HackiOS's kern.exec_inject (bsd/kern/kern_exec.c).
++ */
++static bool
++sweet_exec_inject(struct image_params *imgp, char *env, size_t size)
++{
++	char conf[200];
++	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY), *name = path;
++	size_t namelen;
++
++	if (!PE_parse_boot_argn("sweetinject", conf, sizeof(conf)) ||
++	    strncmp(imgp->ip_strings, EXECUTABLE_KEY, strlen(EXECUTABLE_KEY)) != 0) {
++		return false;
++	}
++	for (const char *c = path; *c != 0; c++) {
++		if (*c == '/') {
++			name = c + 1;
++		}
++	}
++	namelen = strlen(name);
++	if (namelen == 0) {
++		return false;
++	}
++	for (const char *group = conf; *group != 0;) {
++		const char *lib = group, *word;
++		size_t grouplen = 0, liblen = 0;
++
++		while (group[grouplen] != 0 && group[grouplen] != ';') {
++			grouplen++;
++		}
++		while (liblen < grouplen && lib[liblen] != ':') {
++			liblen++;
++		}
++		for (word = lib + liblen + 1; liblen != 0 && liblen < grouplen && word < group + grouplen;) {
++			size_t len = 0;
++
++			while (word + len < group + grouplen && word[len] != ',') {
++				len++;
++			}
++			if (len == namelen && strncmp(word, name, len) == 0) {
++				snprintf(env, size, "DYLD_INSERT_LIBRARIES=%.*s", (int)liblen, lib);
++				return true;
++			}
++			word += len + (word + len < group + grouplen && word[len] == ',');
++		}
++		group += grouplen + (group[grouplen] == ';');
++	}
++	return false;
++}
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -5751,6 +5810,26 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* one more variable for a program that gets a library inserted (see sweet_exec_inject) */
++	{
++		char inject[240];
++
++		if (sweet_exec_inject(imgp, inject, sizeof(inject))) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
