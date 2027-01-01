@@ -1,0 +1,75 @@
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -199,6 +199,7 @@
+ static int cam_noi2c;                           /* sweetcam_noi2c: 1 makes probe behave like look (no I2C) */
+ static int cam_dump;                            /* sweetcam_dump: 1 dumps OV02B10 regs 0x00..0x0f on failure */
+ static int cam_diag;                            /* sweetcamdiag: 1 = flush progress marks to the sweetlog disk (0197 diagnostic) */
++static int cam_ahb_req;                         /* sweetcam_ahb: 1 lets look mode enable the GCC camera AHB clock before reading camcc (0198) */
+ 
+ struct cam_pin_save {
+ 	unsigned pin;
+@@ -2141,18 +2142,32 @@
+ static void
+ cam_look_dump(void)
+ {
++	uint32_t ahb;
++	boolean_t camcc_ok;
++
+ 	if (!cam_map_all()) {
+ 		cam_diag_mark("look: map FAILED");
+ 		return;
+ 	}
+ 	cam_diag_mark("look: map ok");
+-	printf("SWEET CAM: look: read-only MMIO dump; sweetcam_pmic=%d; no I2C, no register writes\n", cam_pmic);
++	printf("SWEET CAM: look: MMIO dump; sweetcam_pmic=%d; no I2C; camcc reads need the camera AHB clock (sweetcam_ahb=1 enables it, else skipped)\n", cam_pmic);
+ 	cam_diag_mark("look: before gcc ahb read");
++	ahb = cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF);
+ 	printf("SWEET CAM: look: GCC_CAMERA_AHB_CBCR (0x0010b008) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
+-	    cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF),
+-	    (unsigned)(cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) & 1u),
+-	    (unsigned)((cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) >> 31) & 1u));
++	    ahb, (unsigned)(ahb & 1u), (unsigned)((ahb >> 31) & 1u));
+ 	cam_diag_mark("look: after gcc ahb read");
++	if (((ahb & CAM_CBCR_OFF) != 0u || (ahb & CAM_CBCR_EN) == 0u) && cam_ahb_req != 0) {
++		printf("SWEET CAM: look: sweetcam_ahb=1: enabling the GCC camera AHB clock (write to 0x0010b008)\n");
++		(void)cam_ahb_up();
++		ahb = cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF);
++		printf("SWEET CAM: look: GCC_CAMERA_AHB_CBCR after enable = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
++		    ahb, (unsigned)(ahb & 1u), (unsigned)((ahb >> 31) & 1u));
++		cam_diag_mark("look: after ahb enable");
++	}
++	camcc_ok = ((ahb & CAM_CBCR_OFF) == 0u && (ahb & CAM_CBCR_EN) != 0u) ? TRUE : FALSE;
++	if (!camcc_ok) {
++		printf("SWEET CAM: look: camera AHB clock is gated (0xb008=0x%08x); CAMCC reads skipped: touching cam_cc while the camera AHB is gated hangs the bus (pass sweetcam_ahb=1 to enable the clock first)\n", ahb);
++	} else {
+ 	cam_diag_mark("look: before camcc 0xc16c read");
+ 	printf("SWEET CAM: look: camcc CAM_CC_GDSC_CBCR (0xc16c) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
+ 	    cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR),
+@@ -2184,12 +2199,15 @@
+ 		    m->cbcr, cam_rd32(cam_camcc + m->cbcr));
+ 		cam_diag_mark_u("look: mclk after", i);
+ 	}
++	}
++
+ 	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
+ 		cam_pin_dump(cam_all_pins[i]);
+ 	}
+ 	cam_diag_mark("look: all pins done");
+-	printf("SWEET CAM: look: DONE: %u pins, 5 MCLK groups, GCC+camcc read; nothing written, no I2C\n",
+-	    (unsigned)CAM_PIN_COUNT);
++	printf("SWEET CAM: look: DONE: %u pins; GCC read; camcc %s; no I2C; look wrote %s\n",
++	    (unsigned)CAM_PIN_COUNT, camcc_ok ? "read" : "skipped (AHB gated)",
++	    cam_ahb_req != 0 ? "only the GCC camera AHB enable" : "nothing");
+ }
+ 
+ /* ---- mode 2: probe (read-only bit-bang + current-state IDs) -------------------------------------------------- */
+@@ -2588,6 +2606,9 @@
+ 	cam_diag = 0;
+ 	(void)PE_parse_boot_argn("sweetcamdiag", &cam_diag, sizeof(cam_diag));
+ 	cam_diag = cam_diag != 0 ? 1 : 0;
++	cam_ahb_req = 0;
++	(void)PE_parse_boot_argn("sweetcam_ahb", &cam_ahb_req, sizeof(cam_ahb_req));
++	cam_ahb_req = cam_ahb_req != 0 ? 1 : 0;
+ 
+ 	printf("SWEET CAM: mode=%d slot=%d bus=%d scan=%d pmic=%d rpmh=%d delay=%d nopd=%d noi2c=%d dump=%d\n",
+ 	    cam_mode, cam_slot, cam_bus, cam_scan, cam_pmic, cam_rpmh_mode, cam_delay_ms, cam_nopd,
