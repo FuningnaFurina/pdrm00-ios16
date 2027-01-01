@@ -1,4 +1,24 @@
-# 下一次开工（刷新于 2027-01-01 22:25）
+# 下一次开工（刷新于 2027-01-01 23:02）
+
+## 最新（01-01 23:02）：vbt4 成功——蓝牙协议栈在真机跑通！BlueTool responder 工作，Stack initialization complete，H4 已连，HCI 正常往返
+- 22:47:57 刷 root33（D:\hackios-images\ios16-root33.img，md5 2e542d5bd8d02c74fa10349ac6298640；22:56:49 dd 完成，22:58:18 设备端 md5 校验一致）→ 22:58:22 adb reboot bootloader → 22:58:26 fastboot boot m2-m7c15.img（k72 = 0199，md5 FDCBDB376C528D6EFDDCD1C08CE7F0E8）→ 23:01:32 采集完成。
+- logs/serial-vbt4.txt（5068 行，353,806 B）：RADIO_UP=True，restarting=0，SpringBoard=True；关键行：
+  - `|BlueTool| sweet-bt: BlueTool: main() at 0x1003ac110 now goes to our responder`
+  - `|BlueTool| sweet-bt: BlueTool (ours): answering boot/init/deepsleep on com.apple.BlueTool; Apple's BlueTool does not run`
+  - `|BlueTool| sweet-bt: BlueTool (ours): RunBuiltinScript boot -> result 0` → `|bluetoothd| btd: BlueTool finished running %{public}s script |boot`
+  - `|bluetoothd| btd: Bluetooth modification is allowed and OS build updated. Turning BT on`
+  - `|BlueTool| sweet-bt: BlueTool (ours): RunBuiltinScript init -> result 0` → `|bluetoothd| btd: BlueTool finished running %{public}s script |init`
+  - `SWEET BT: H4: connected (uid 501, unit 1)`（kernel，sweet_bt.c:816 附近）
+  - `|bluetoothd| btd: Stack initialization complete` → `SWEET BT: iOS: HCI 0x80f/0xc16/0xc18/... 0xc13 (252 bytes)` 等 124 次 HCI 命令经 kernel 转发/应答（另有 `answered here, not sent to the chip`：0xc5b、0xc16、0xc18 等 0189/0196 的 fake 应答）→ `Stack will start ... STACK_BUSY -> STACK_READY`、`PowerManager power state is %d |2`、`Stack Did Start`、`BTResourceManager LE initialized.`、`CloudPairing is Enabled`、`Stack initialization complete`。无 `refused by the chip`、无 `Bluetooth error - restarting`、无 BlueTool crash。
+- 说明：0199（SweetKeyStore wrap/unwrap）+ root33（diag3 注入库修 `dispatch_get_main_queue`）共同解锁 BT W2 端到端。手机现停在 vbt4 的 iOS（root33，k72 内存内核）。
+- 待用户验证：设置里蓝牙开关/扫描/配对（如能看到设备/配对成功再往音频或 BLE 功能走）。
+- 待办：
+  1. 等用户反馈设置中蓝牙状态；如需可让用户试开关蓝牙（若开关瞬间崩溃，查 `H4 transport's stack-stopped handler filled` 是否生效及 serial）。
+  2. BT W3 优化（按 notes/M11-bt-w2-plan.md：UART 921600 = 之前 0145 内容→新序号 0200?；NVM tag17；0144 sync_internal；都还未提交）。
+  3. 相机 C1 已完成（vcam3 5/5 通过）；其余 C2、GPU G1 真驱动、传感器等见旧计划。
+  4. 仓库最新提交 e30d1b3c（diag3 lib+inject-src+notes）；工具 .tmp/bt-diag3/run-vbt4.ps1（runner 模板，flash rootX + fastboot boot + capture）。
+- 注：diag3 注入库（70,576 B md5 a42da36da77eb908d4926ad34f9dc923）含 diag 钩子与 sweetbtdiag=1 支持；后续做正式版时可改成干净库（不 hook 0196 诊断回调），目前功能等价。
+
 
 ## 最新（01-01 22:25）：0199 已在真机生效（vbt3）；新阻塞 = BlueTool 注入库缺符号崩溃，已修并做好 root33，等 TWRP 跑 vbt4
 - **vbt3（k72 = 0199，root32d）**：22:02:35 fastboot boot m2-m7c15.img（md5 FDCBDB376C528D6EFDDCD1C08CE7F0E8），22:04:31 判 BOOTED（serial 318,100 B，W3 DONE、SpringBoard 正常）。logs/serial-vbt3.txt（4921 行）：
