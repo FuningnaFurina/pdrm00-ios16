@@ -1,0 +1,92 @@
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -170,6 +170,47 @@
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * kAKSWrapKey / kAKSUnwrapKey (selectors 10 and 11): securityd gives every
++ * keychain item a key of its own and has it wrapped with the key of the
++ * item's protection class before storing it (kAKSWrapKey), and unwraps it
++ * to read the item (kAKSUnwrapKey). With no passcode there are no class keys
++ * here, so the wrap is a reversible transformation: a mark, the class, then
++ * the key mixed with a fixed pattern (the protocol iOS 16 callers expect:
++ * a wrapped key is 8 bytes longer than the key). Structure input may arrive
++ * inline or as a memory descriptor.
++ */
++static const uint8_t sweet_aks_wrap_mark[4] = { 'H', 'K', 'w', 'r' };
++
++static void
++sweet_aks_wrap_mix(uint8_t *bytes, size_t length)
++{
++	for (size_t i = 0; i < length; i++) {
++		bytes[i] ^= (uint8_t)(0x5a + 37 * i);
++	}
++}
++
++static uint32_t
++sweet_aks_struct_in(IOExternalMethodArguments *args, uint8_t *buf, uint32_t cap)
++{
++	uint32_t len = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++
++	if (len == 0 || len > cap) {
++		return 0;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->readBytes(0, buf, len) != len) {
++			return 0;
++		}
++	} else if (args->structureInput != NULL) {
++		memcpy(buf, args->structureInput, len);
++	} else {
++		return 0;
++	}
++	return len;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -227,6 +268,41 @@
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey: {
++		uint8_t key[64], wrapped[8 + 64];
++		uint32_t length = sweet_aks_struct_in(args, key, sizeof(key));
++
++		if (length == 0 || args->scalarInputCount < 2) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		memcpy(wrapped, sweet_aks_wrap_mark, sizeof(sweet_aks_wrap_mark));
++		wrapped[4] = (uint8_t)args->scalarInput[1];
++		wrapped[5] = wrapped[6] = wrapped[7] = 0;
++		memcpy(wrapped + 8, key, length);
++		sweet_aks_wrap_mix(wrapped + 8, length);
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = args->scalarInput[1];
++			args->scalarOutputCount = 1;
++		}
++		ret = sweet_aks_struct_out(args, wrapped, 8 + length);
++		break;
++	}
++	case kAKSUnwrapKey: {
++		uint8_t wrapped[8 + 64], key[64];
++		uint32_t length = sweet_aks_struct_in(args, wrapped, sizeof(wrapped));
++
++		if (length <= 8 ||
++		    memcmp(wrapped, sweet_aks_wrap_mark, sizeof(sweet_aks_wrap_mark)) != 0) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		length -= 8;
++		memcpy(key, wrapped + 8, length);
++		sweet_aks_wrap_mix(key, length);
++		ret = sweet_aks_struct_out(args, key, length);
++		break;
++	}
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
