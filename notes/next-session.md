@@ -1,3 +1,35 @@
+# 下一次开工（刷新于 2027-01-02 04:24）
+
+## 最新（01-02 04:24）：Settings 蓝牙开关灰 —— 探针路线进展与停点
+
+**用户指令：** m40423「卧槽我要睡觉了，你找个地方停下吧」。手机当前停在 **TWRP**（recovery，serial 7a9ba189）；off 状态已刷 root36（+m7c18），因为 probe2 的 bug 打开设置会闪退，**下次开工第一步就是刷 root37 + 启动 m7c19**。
+
+### 1) m7c17 + probe1 结果（vbt7，03:24 启动，root35，m7c17 cmdline 606 字符）
+- boot-args 截断问题已确认并修复：内核 boot_args 上限 **607 字符**（launchd 打印的 `boot-args =` 恰 607 字符，m7c16 的 642 字符在 `sweetnull=backboardd,SpringBo` 被截断，导致 Preferences 不在 sweetnull、bluetoothd 的 os_log 镜像消失）。m7c17 把 `sweetbtlog=1 sweetbtdiag=1` 去掉、sweetnull 去掉 BlueTool → 606 字符，全部生效。
+- 探针 libsweet-probe.dylib 成功注入 Preferences（root35）：`PROBE[t=2/5/10/20/40]` 都打印：
+  - `BluetoothManager=0x2206483b0`；`class responds to sharedConnection: 0`（我猜错了方法名，没取到对象）
+  - `MCProfileConnection ... sharedConnection=0x281e40090`；**`MC -isBluetoothModificationAllowed -> 1`**（MC 允许改蓝牙，不是限制问题）。
+- 正确的方法名从符号表确认：BluetoothManager 的类方法 `+sharedInstance`（/root/work/ios16/BT.str:947 `sharedInstance`；属性/方法含 `available`、`enabled`、`powerState`、`isBluetoothModificationAllowed`、`connectable`、`isDiscoverable`、`deviceScanningEnabled`、`devicePairingEnabled`、`denylistEnabled`、`cloudPaired` 等；BT.str:378 `%s - toggling: %s, powerstate: %d`、BT.str:1030 `updatePowerState:powerSpec:`）。
+
+### 2) probe2 的 bug（vbt8，03:54 启动 root36+m7c18）：打开设置闪退
+- probe2.c（.tmp/settings-probe/probe2.c）用 `dispatch_async(dispatch_get_main_queue(), ^{ query_post(...); })` 在后台线程睡眠后投递到主队列 → 未定义符号包含 `_dispatch_get_main_queue`、`_dispatch_async`、`__NSConcreteGlobalBlock` 等；**iOS 上 `dispatch_get_main_queue` 是头文件内联宏（取 `_dispatch_main_q` 变量），不是导出函数** → dyld 缺符号崩溃。
+- 日志 logs/sweetlog-vbt8.txt 实证：`exec Preferences` → `PROBE2: libsweet-probe2 loaded into Preferences` → `|Preferences| missing symbol called` → `CRASH Preferences[277/280/...] sig 6 code 0x0 ... reason ns 6 code 0x4: missing symbol called`（pc 0x1afbd0ee4 等，6 次循环）；bluetoothd 本身 0 重启、H4: connected 1。
+
+### 3) probe3（修正版）已构建 —— 下次直接刷
+- `.tmp/settings-probe/probe3.c`：只在 **constructor 主线程** 同步查一次，无线程/无 block/无 dispatch；未定义符号仅：`___stack_chk_fail/_guard, _getprogname, _objc_getClass, _objc_msgSend, _sel_registerName, _vsnprintf, _write, dyld_stub_binder`。
+  - 查询：`+[BluetoothManager sharedInstance]`（responds 检查）→ `available/enabled/powerState/isBluetoothModificationAllowed/connectable/isDiscoverable/deviceScanningEnabled/devicePairingEnabled/denylistEnabled/cloudPaired/isAnyoneScanning/bluetoothAvailable`，以及 `+[PSBluetoothSettingsDetail isEnabled]`；输出 `PROBE3[...]`。
+- 产物：`libsweet-probe3.dylib` 66,864 B md5 `875ac30b577d3768da36076d84886f90` sha256 `5051915e80cfb78cde5046f90d0756a04befd02c317466bb7db8b886fdbf47ba`（.tmp/settings-probe/）。
+- **root37** = root36 + `/usr/local/lib/libsweet-probe3.dylib`：WSL `/root/work/ios16/root37.img` 与 **`C:\Users\Elysia\hackios-images\ios16-root37.img`** 均为 17,179,869,184 B，md5 **`26127375a520b81ca5dab65de4a330e7`**；guest 校验：probe3 md5 正确；libsweet-bt.dylib a42da36d…、probe 1542186c…、probe2 42434003…、aw8697_haptic.bin 875ca9b8…、Settings.plist 7b3676cb… 均未变，fw 21 个，fsck OK。注意：hfsvm-putroot37.sh 的 `insmod /modules/$m.ko` 要带全路径（第一次写成 `insmod $m` 导致 hfsplus 加载失败、镜像等于 root36）。
+- **m7c19**（k72 内核，cmdline 595 字符，`sweetinject=...libsweet-bt.dylib:bluetoothd,BlueTool;...libsweet-probe3.dylib:Preferences`，`sweetnull=backboardd,bluetoothd,Preferences`）：payload-m7c19.bin 27,373,280 B；**`port\pdrm00\shim\m2-m7c19.img` 100,096,448 B md5 `9993BF7DF4B608035C51BAA7C2EBF12C`**（tools/build-m7c19.ps1）。
+- 已弃用：root35（m7c17 用）、root36/m7c18（probe2 闪退）。保留 root37 + m7c19 为下一步。
+
+### 4) 下次开工步骤（手机停在 TWRP）
+1. 写 `.tmp/settings-probe/run-vbt9.ps1`（可抄 run-vbt8.ps1）：等 TWRP → 刷 `C:\Users\Elysia\hackios-images\ios16-root37.img`（expect md5 `26127375a520b81ca5dab65de4a330e7`，tools\flash-resume.py）→ 设备 md5 校验 → reboot bootloader → fastboot boot `port\pdrm00\shim\m2-m7c19.img` → capture serial-vbt9.txt。
+2. 启动后叫用户：打开 **设置 → 蓝牙** 页，停 30–60 秒（这次不会闪退；PROBE3 在 Settings 进程启动瞬间打印一次）→ 进 TWRP → 拉 sda11 尾部（`adb shell "dd if=/dev/block/sda11 bs=4096 skip=27890162 count=1025 of=/tmp/sweetlog.bin"`，adb pull → logs\sweetlog-vbt9.bin → `python -X utf8 .tmp\bt-settings\decode.py logs\sweetlog-vbt9.bin logs\sweetlog-vbt9.txt`）→ 看 `PROBE3[load]` 的 available/powerState/enabled/isBluetoothModificationAllowed/PSBluetoothSettingsDetail isEnabled。
+3. 依据结果修开关灰：若 available=0 / powerState 异常 → 查 BluetoothManager 依赖（与 bluetoothd / BT 状态 / 能力 / 配置）；若 enabled=0 且可修改=1 → 可能是开机未自动开蓝牙/持久化状态，可试 `setEnabled:`？；注意 user 现在不能点（灰）= 设置侧 enabled 来自 BluetoothManager 的 available/enabled 或 PSBluetoothSettingsDetail isEnabled。
+4. 其它待办不变：BT W2 验证通过（H4 connected、Stack initialization complete、Stack Did Start、0 重启）但 Setting 开关灰、蓝牙不可用；相机 C1 5/5 PASS（0192 已提交，C2+未做）；GPU G0 已实机（"SWEET FB: empty IOAcceleratorES published"），G1 未做；振动 H1/H2（H2 root31 已含 aw8697_haptic.bin）；BT W3（0192/0193 已应用进 w3? w3 树已有 0192-0199；未提交到仓库的补丁：0192 camera、0193 GPU G0、0195 BT W2、0197/0198 camera diag 等需按需提交）；交付 docs/08、README、9008 审计、package-release。
+- 红线不变：不写 boot/system/super；fastboot boot + TWRP；保留 9008；PMIC 只读（例外 GPIO6 0x41 已授权）；append-only 补丁；及时更新 notes。
+
 # 下一次开工（刷新于 2027-01-02 03:18 清理）
 
 ## 最新（01-02 03:18）：磁盘清理（D 盘曾满）
