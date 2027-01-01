@@ -1,3 +1,16 @@
+# 下一次开工（刷新于 2027-01-01 17:15）
+## 最新（01-01 17:15）：**相机 C1 mode 3 真机一次通过——5/5 传感器 ID 全读出（T1 档供电，PM8008 写 + RPMh ldoa15 投票；用户 17:06 授权“能恢复就可以”），自动 teardown 完成（各 LDO 关断读回 bit7=0 确认、chip_enable 恢复、22 引脚恢复），随后正常进桌面（serial 288,006 B，17:10:46 SpringBoard）。**
+- vcam3 = k71 + V0 + `sweetcam=3 sweetcam_pmic=1 sweetcamdiag=1`（payload 27,373,168 B md5 27C861196D197BA32047DE90232A92FF；m2-vcam3.img md5 BE947FEDA423319FBE1B1EF40E830EE7）。运行日志 logs\serial-vcam3.txt（142 行 SWEET CAM）。
+- 结果：`SWEET CAM: C1 RESULT: 5/5 PASS; ids: s2=0x0615 s0=0x0766 s1=0x0481 s3=0x30d5 s4=0x002b`；`DONE pass=5/5 fail=0`；`teardown: complete (run-enabled LDOs confirmed off, chip_enable restored, pins restored)`。
+  - s2 front：IMX615 0x0615 @addr 0x10，**bus=3**（SDA gpio107/SCL gpio108），tier T1；T0 时 l6 单独上电各总线 timeout，T1 加 ldoa15=1800 mV ACTIVE vote 后 bus3 一次读到（bus1/0/2 仍 NACK）。
+  - s0 main：IMX766 0x0766 @0x10 reg 0x0016 bus0（gpio101/102）tier T1（l3 2900 mV + l5 1800 mV + DVIG0 gpio125）。
+  - s1 ultrawide：IMX481 0x0481 @0x1a reg 0x0016 bus1（gpio103/104）tier T1（l4 2800 mV + l1 1050 mV）。
+  - s3 tele：S5K3M5 0x30d5 @0x2d reg 0x0000 bus2（gpio105/106）tier T1（l7 2800 mV + l2 1050 mV）。
+  - s4 macro：OV02B10 0x002b @0x3d reg 0x0002（8bit-reg/2B-data@0x02）bus2 tier T1（l4 2800 mV）；8bit@0x02 常读 0x00，需用 reg 0x0002/0x0003 或 0x0302 16-bit 形式。
+  - PM8008 REVID=0x01；`chip enable already 1; left as found`；rpmh ldoa15=1800 mV vote 保持（no release API，日志注明 kept on；重启后 PMIC 状态复位）。
+- C1 结论：硬件与 M13-camera-c1-plan.md 一致（front 实际 bus=3）；后续相机驱动（C2）设计可基于这些确定值。授权范围仅此相机供电探测（PM8008 写 + RPMh ldoa15 投票）；其余 PMIC 仍只读。
+- 变体 vbt1（BT W2：sweetbt=6 sweetbtlog=1 + inject + nulls，k71；payload md5 CEB817452B9153EFB9FE4779A7717341 / img md5 0FBA33998BF16E9550F76423EFF1FF13）**尚未测**（vcam3 boot 成功后 runner 按设计停止）。设备现在在 iOS（SpringBoard）。
+- 下一步：用户下次进 TWRP → 跑 .tmp\run-vbt1.ps1（已备；WaitTwrpMin 参数默认 15 分钟）；随后相机下一步（C2：IMX766 上电初始化/预览通道）待规划。
 # 下一次开工（刷新于 2027-01-01 17:00）
 ## 最新（01-01 17:00）：**0198 真机验证通过：vd2（k71 + V0 + `sweetcam=1 sweetcamdiag=1 sweetcam_ahb=1`）16:58:27 进桌面（W3DONE/SpringBoard 皆 True，serial 281,759 B）；`sweetcam_ahb=1` 写 GCC 0x0010b008 使 to 0x00000001 后 CAMCC 全部可读：camcc GDSC_CBCR(0xc16c)=0x00000001、TITAN_TOP_GDSCR(0xc144)=0x0022f001、TITAN CFG(0xc148)=0x00088000、MCLK0–4 rcg cmd=0x80000000/cbcr=0x80000000（全部门控）——相机时钟/电源域当前全关。`sweetcam=1` 默认（不带 ahb）仍会崩，vd1 未测。**
 - k71 kernel：27,994,552 B sha256 fbb9973eec12e9a6193712cac7f2651555205aedab48345cfea35c5f9ea00722 md5 3B8ECEBB08D7A885E4B113CBFEBAE80D（artifact 18391029689 / 71,420,176 B，buildtree 18391987136）。CI run 53114127208 attempt 1 success（16:48:44）。
