@@ -1,0 +1,185 @@
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -198,6 +198,7 @@
+ static int cam_nopd;                            /* sweetcam_nopd: 1 leave rails/MCLK/reset/pins on (debug only) */
+ static int cam_noi2c;                           /* sweetcam_noi2c: 1 makes probe behave like look (no I2C) */
+ static int cam_dump;                            /* sweetcam_dump: 1 dumps OV02B10 regs 0x00..0x0f on failure */
++static int cam_diag;                            /* sweetcamdiag: 1 = flush progress marks to the sweetlog disk (0197 diagnostic) */
+ 
+ struct cam_pin_save {
+ 	unsigned pin;
+@@ -2047,14 +2048,52 @@
+ 
+ /* ---- mode 1: look (read-only MMIO) -------------------------------------------------------------------------- */
+ 
++/* 0197 diagnostic: flush a progress mark to the sweetlog area so it survives a panic (sweetcamdiag=1). */
++extern void sweet_log_flush_now(void);
++
++static void
++cam_diag_sync(void)
++{
++	sweet_log_flush_now();
++	delay(250);
++}
++
++static void
++cam_diag_mark(const char *what)
++{
++	if (cam_diag == 0) {
++		return;
++	}
++	printf("SWEET CAM: MARK %s\n", what);
++	cam_diag_sync();
++}
++
++static void
++cam_diag_mark_u(const char *what, unsigned v)
++{
++	if (cam_diag == 0) {
++		return;
++	}
++	printf("SWEET CAM: MARK %s %u\n", what, v);
++	cam_diag_sync();
++}
++
+ /* Map the four pages C1 needs.  Mapping itself is the only side effect; every accessor below is a read. */
+ static boolean_t
+ cam_map_all(void)
+ {
++	cam_diag_mark_u("map: before north", __LINE__);
+ 	cam_tlmm_north = ml_io_map((vm_offset_t)CAM_TLMM_NORTH_PHYS, CAM_TLMM_TILE_SIZE);
++	cam_diag_mark_u("map: after north", __LINE__);
++	cam_diag_mark_u("map: before south", __LINE__);
+ 	cam_tlmm_south = ml_io_map((vm_offset_t)CAM_TLMM_SOUTH_PHYS, CAM_TLMM_TILE_SIZE);
++	cam_diag_mark_u("map: after south", __LINE__);
++	cam_diag_mark_u("map: before camcc", __LINE__);
+ 	cam_camcc = ml_io_map((vm_offset_t)CAM_CC_PHYS, CAM_CC_SIZE);
++	cam_diag_mark_u("map: after camcc", __LINE__);
++	cam_diag_mark_u("map: before gcc", __LINE__);
+ 	cam_gcc = ml_io_map((vm_offset_t)CAM_GCC_AHB_PHYS, CAM_GCC_AHB_SIZE);
++	cam_diag_mark_u("map: after gcc", __LINE__);
+ 	if (cam_tlmm_north == 0 || cam_tlmm_south == 0 || cam_camcc == 0 || cam_gcc == 0) {
+ 		printf("SWEET CAM: ERROR ml_io_map failed: north=%#llx south=%#llx camcc=%#llx gcc=%#llx (is 0191 16 MB io_map in this kernel?)\n",
+ 		    (unsigned long long)cam_tlmm_north, (unsigned long long)cam_tlmm_south,
+@@ -2076,6 +2115,7 @@
+ 	uint32_t cfg, io;
+ 	unsigned fn, pull, drive, oe, in;
+ 
++	cam_diag_mark_u("look: pin before", pin);
+ 	if (base == 0 || tile < 0) {
+ 		printf("SWEET CAM: look: pin=%u tile=UNKNOWN (not in the camera pin table)\n", pin);
+ 		return;
+@@ -2090,6 +2130,7 @@
+ 	printf("SWEET CAM: look: pin=%u(%s) tile=%s addr=%#llx cfg=0x%08x io=0x%08x (fn=%u, pull=%u, drv=%umA, oe=%u, in=%u)\n",
+ 	    pin, cam_pin_role(pin), cam_pin_tile_name(tile), (unsigned long long)base, cfg, io,
+ 	    fn, pull, (drive + 1u) * 2u, oe, in);
++	cam_diag_mark_u("look: pin after", pin);
+ }
+ 
+ /*
+@@ -2101,27 +2142,38 @@
+ cam_look_dump(void)
+ {
+ 	if (!cam_map_all()) {
++		cam_diag_mark("look: map FAILED");
+ 		return;
+ 	}
++	cam_diag_mark("look: map ok");
+ 	printf("SWEET CAM: look: read-only MMIO dump; sweetcam_pmic=%d; no I2C, no register writes\n", cam_pmic);
++	cam_diag_mark("look: before gcc ahb read");
+ 	printf("SWEET CAM: look: GCC_CAMERA_AHB_CBCR (0x0010b008) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
+ 	    cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF),
+ 	    (unsigned)(cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) & 1u),
+ 	    (unsigned)((cam_rd32(cam_gcc + CAM_GCC_AHB_CBCR_OFF) >> 31) & 1u));
++	cam_diag_mark("look: after gcc ahb read");
++	cam_diag_mark("look: before camcc 0xc16c read");
+ 	printf("SWEET CAM: look: camcc CAM_CC_GDSC_CBCR (0xc16c) = 0x%08x (bit0 enable=%u, bit31 off=%u)\n",
+ 	    cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR),
+ 	    (unsigned)(cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR) & 1u),
+ 	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_GDSC_CBCR) >> 31) & 1u));
++	cam_diag_mark("look: after camcc 0xc16c read");
++	cam_diag_mark("look: before camcc 0xc144 read");
+ 	printf("SWEET CAM: look: camcc TITAN_TOP_GDSCR (0xc144) = 0x%08x (bit0 collapse=%u, bit31 on=%u)\n",
+ 	    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR),
+ 	    (unsigned)(cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR) & 1u),
+ 	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_TITAN_GDSCR) >> 31) & 1u));
++	cam_diag_mark("look: after camcc 0xc144 read");
++	cam_diag_mark("look: before camcc 0xc148 read");
+ 	printf("SWEET CAM: look: camcc TITAN_TOP_GDSC_CFG (0xc148) = 0x%08x (bit16 up=%u)\n",
+ 	    cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG),
+ 	    (unsigned)((cam_rd32(cam_camcc + CAM_CC_TITAN_GDSC_CFG) >> 16) & 1u));
++	cam_diag_mark("look: after camcc 0xc148 read");
+ 	for (unsigned i = 0; i < 5u; i++) {
+ 		const struct cam_mclk *m = &cam_mclks[i];
+ 
++		cam_diag_mark_u("look: mclk before", i);
+ 		printf("SWEET CAM: look: MCLK%u rcg@0x%04x cmd=0x%08x cfg=0x%08x m=0x%08x n=0x%08x d=0x%08x cbcr@0x%04x=0x%08x\n",
+ 		    i, m->rcg,
+ 		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_CMD_OFF),
+@@ -2130,10 +2182,12 @@
+ 		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_N_OFF),
+ 		    cam_rd32(cam_camcc + m->rcg + CAM_CC_MCLK_D_OFF),
+ 		    m->cbcr, cam_rd32(cam_camcc + m->cbcr));
++		cam_diag_mark_u("look: mclk after", i);
+ 	}
+ 	for (unsigned i = 0; i < CAM_PIN_COUNT; i++) {
+ 		cam_pin_dump(cam_all_pins[i]);
+ 	}
++	cam_diag_mark("look: all pins done");
+ 	printf("SWEET CAM: look: DONE: %u pins, 5 MCLK groups, GCC+camcc read; nothing written, no I2C\n",
+ 	    (unsigned)CAM_PIN_COUNT);
+ }
+@@ -2154,9 +2208,12 @@
+ 	int rc;
+ 
+ 	if (!cam_map_all()) {
++		cam_diag_mark("probe: map FAILED");
+ 		return;
+ 	}
++	cam_diag_mark("probe: map ok");
+ 	cam_pins_save_all();
++	cam_diag_mark("probe: pins saved");
+ 	printf("SWEET CAM: probe: read-only PM8008/LDO state and current-state IDs; no PMIC writes, no clocks, no reset\n");
+ 
+ 	rc = pm_read_reg(PM8008_CHIP_ADDR, PM8008_REVID, revid, 4u);
+@@ -2469,14 +2526,18 @@
+ sweet_cam_thread(__unused void *unused, __unused wait_result_t result)
+ {
+ 	if (cam_mode == 1) {
++		cam_diag_mark("thread: mode 1 enter");
+ 		cam_look_dump();
++		cam_diag_mark("thread: mode 1 done");
+ 	} else if (cam_mode == 2) {
++		cam_diag_mark("thread: mode 2 enter");
+ 		if (cam_noi2c != 0) {
+ 			printf("SWEET CAM: probe: sweetcam_noi2c=1; skipping all I2C (register look only)\n");
+ 			cam_look_dump();
+ 		} else {
+ 			cam_probe_dump();
+ 		}
++		cam_diag_mark("thread: mode 2 done");
+ 	} else if (cam_mode == 3) {
+ 		cam_run_mode3();
+ 	}
+@@ -2524,6 +2585,9 @@
+ 	(void)PE_parse_boot_argn("sweetcam_nopd", &cam_nopd, sizeof(cam_nopd));
+ 	(void)PE_parse_boot_argn("sweetcam_noi2c", &cam_noi2c, sizeof(cam_noi2c));
+ 	(void)PE_parse_boot_argn("sweetcam_dump", &cam_dump, sizeof(cam_dump));
++	cam_diag = 0;
++	(void)PE_parse_boot_argn("sweetcamdiag", &cam_diag, sizeof(cam_diag));
++	cam_diag = cam_diag != 0 ? 1 : 0;
+ 
+ 	printf("SWEET CAM: mode=%d slot=%d bus=%d scan=%d pmic=%d rpmh=%d delay=%d nopd=%d noi2c=%d dump=%d\n",
+ 	    cam_mode, cam_slot, cam_bus, cam_scan, cam_pmic, cam_rpmh_mode, cam_delay_ms, cam_nopd,
+@@ -2559,9 +2623,11 @@
+ 	cam_noi2c = cam_noi2c != 0 ? 1 : 0;
+ 	cam_dump = cam_dump != 0 ? 1 : 0;
+ 
++	cam_diag_mark("init: before kernel_thread_start");
+ 	if (kernel_thread_start(sweet_cam_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_set_thread_name(thread, "sweet-cam");
+ 		thread_deallocate(thread);
++		cam_diag_mark("init: thread started");
+ 	} else {
+ 		printf("SWEET CAM: ERROR kernel_thread_start failed; mode=%d not executed\n", cam_mode);
+ 	}
