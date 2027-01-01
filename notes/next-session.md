@@ -1,3 +1,12 @@
+# 下一次开工（刷新于 2027-01-02 03:18 清理）
+
+## 最新（01-02 03:18）：磁盘清理（D 盘曾满）
+- 已删 D:\hackios-images 的全部旧 root 镜像（root4-vm/25/27/29/30/31/32/32b/32c/32d/33/34），D 盘可用 215.8 GB，D:\hackios-images 现为空。
+- 现役镜像统一放 `C:\Users\Elysia\hackios-images\`：ios16-root30.img（md5 dc5be57d14bf99f80c6a5fe4923cd871）、ios16-root34.img（md5 eaee3c7a1f8342b0881b0f3b013e73d7）、ios16-root35.img（md5 8332518b43f00d7cc3811e4f9795984f，当前刷在手机上）。WSL `/root/work/ios16/` 只留 root34.img、root35.img（/ 可用 890G）。以后新镜像一律放 C:\Users\Elysia\hackios-images，不要再写 D:。
+- 手机状态：m7c16（k72）+ root35 在 02:53 启动成功，已到 SpringBoard（WiFi/BT 正常，蓝牙 0 重启），等用户打开 设置→蓝牙 停留 40 s 触发 PROBE 输出（探针 libsweet-probe.dylib 注入 Preferences）；之后拉 sweetlog 看 `PROBE[...]`。见下方 02:42 节。
+
+---
+
 # 下一次开工（刷新于 2027-01-02 02:42）
 
 ## 最新（01-02 02:42）：Settings 蓝牙开关灰 → 运行时探针 libsweet-probe.dylib（root35 + m7c16）
