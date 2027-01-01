@@ -1,4 +1,15 @@
-# 下一次开工（刷新于 2027-01-01 21:35）
+# 下一次开工（刷新于 2027-01-01 21:51）
+
+## 最新（01-01 21:50）：0199 的 CI 成功，k72 与 m7c15 已构建；等用户进 TWRP 跑 vbt3（BT W2 + 0199 AKS wrap/unwrap）
+- CI run 53145933699（head a7b4b362，attempt 1）21:44:52 成功。artifacts：xnu-kernel 18404606656 size 71428171；xnu-buildtree 18404856065 size 27629795。
+- k72 内核：research/artifacts/k72/kernel.development.sweet 27,994,672 B sha256 b1bd6057b6c4d408f773f3c1bb0de29abf551052fee633feb669b1bb5bbb0879 md5 E7E1491C42951D4B843966D0BA8783BF。
+- payload-m7c15.bin 27,373,280 B；m2-m7c15.img 100,096,448 B md5 FDCBDB376C528D6EFDDCD1C08CE7F0E8（tools/build-m7c15.ps1）。
+- m7c15 的 cmdline = V0 基础参数 + sweetht=3 sweetbt=6 sweetbtlog=1 sweetbtdiag=1 sweetinject=/usr/local/lib/libsweet-bt.dylib:bluetoothd,BlueTool sweetnull=backboardd,SpringBoard,bluetoothd,BlueTool（不带 sweetcam/sweetgpu）。
+- 测试机 root32d 已刷好（root31 + diag2 版 libsweet-bt.dylib，md5 1650f5031a28024a310a7726b2ba265b），只需 fastboot boot m2-m7c15.img。
+- 运行器 .tmp/run-vbt3.ps1：等 TWRP（-WaitTwrpMin 240）→ adb reboot bootloader → fastboot boot m2-m7c15.img → tools/fast-serial-capture.ps1 采 logs/serial-vbt3.txt（40s 等待/75s 上限），日志 logs/vbt3-run.log。
+- 验证点（vbt3）：① sweet-bt: bluetoothd injected 行后应出现 `Beginning asynchronous power init` → `Booting chipset` → `Powering on chipset` → `BlueTool finished running ... script` → `Stack initialization complete`；② kernel 串口应出现 `SWEET BT: H4: connected` 与 `SWEET BT: iOS: HCI 0x... answered here`；③ 看是否还有 `SWEET AKS: securityd sel 10 ... -> 0xe00002c7`、`still getting errSecUpgradePending`、`Bluetooth error - restarting ... reason=130`；④ 若 bluetoothd 仍重启，先取 `DIAG cb ret_off=...`/reason 再定位。注意：如串口没出 DIAG cb 行可能是 diag2 库未打印（成功路径无回调），磁盘 sweetlog 仍可用 sda11 末端 dd 拉取解码。
+- 若 bluetoothd 走到电源上电/BlueTool 阶段失败：下一步看 `sweet-bt: BlueTool` 与 `/usr/sbin/BlueTool` 是否被 launchd 拉起（0196 注入 BlueTool 的 LC_MAIN 重定向到 XPC responder，需要 libsweet-bt.dylib 在 /usr/local/lib/）。
+
 ## 最新（01-01 21:35）：**BT W2 重启循环根因已定位：SweetKeyStore 未实现 kAKSWrapKey/kAKSUnwrapKey（securityd sel 10 -> kIOReturnUnsupported -> _BTKCGetDataCopy 返回 errSecUpgradePending -> readRootKeys 失败 -> 0x82 -> bluetoothd 重启 reason=130）。已生成 0199 补丁（待 CI -> m7c15）。**
 - vbt2e（root32d=diag2 钩子；k71 内核 V0 参数 + sweetbt=6 sweetbtlog=1 + sweetinject=/usr/local/lib/libsweet-bt.dylib:bluetoothd,BlueTool + sweetnull=backboardd,SpringBoard,bluetoothd,BlueTool）21:18:18 boot，21:21:35 跑完：logs/serial-vbt2e.txt 5029 行；每次 bluetoothd 打印 os_log hooked 后 `sweet-bt: DIAG cb ret_off=0x5993e4 x0=0x102805930(堆地址) x1=0x82 x2=0x16f27aef8(栈) x3=0x1 x4=0x40`，`ctx(long=0)=''` -> `btd: Bluetooth error - restarting { build=release, reason=130, context="" }`，共 12 次（bluetoothd 共 14 次启动：前 2 次 `No bluetooth on this device.`）；仍未到 `Beginning asynchronous power init`，无 BlueTool exec，无 H4: connected。
 - 反汇编定位：回调 0x100487df8 的 x1=status=0x82(130=OI_STATUS_ACCESS_DENIED)；调用点 0x1005993e0（ret_off 0x5993e4）在函数 0x100599048 内：`mov x0,x19; bl 0x100594fac; cbnz w0, 0x1005993b0` -> 0x1005993b0 把返回值(x20)交给回调(w3=1) -> brk #1。即 **0x100594fac 返回 0x82**。
