@@ -1,5 +1,30 @@
 # 下一次开工（刷新于 2027-01-02 04:24）
 
+## 最新（01-03 01:30）：Settings 蓝牙开关灰 —— probe7/vbt13 结果与 BluetoothManager 离线反汇编；停点
+
+**用户指令：** m41251「找个地方停下吧，我要休息了」。设备状态：root41（md5 b8d1436e73d20bbb913e1c2caad43e69）已刷入；vbt13 = m7c23（k72，cmdline 595 字，sweetinject 含 libsweet-probe7.dylib:Preferences）+ root41，23:47:00 启动；用户 00:18:20 进 TWRP。日志已拉并解码：logs\\sweetlog-vbt13.bin（md5 d30051b1e9420da2894d7284f577ca3c）→ logs\\sweetlog-vbt13.txt（magic SWEETLOG ver1 size 4194304 total 513050 seq 266，7,997 行）。手机当前应在 TWRP，开工先 adb/fastboot 确认。
+
+### 1) probe7（root41 / m7c23 / vbt13）结论
+- PROBE7 307 行：`-[BluetoothManager _attach] -> 1`（first sharedInstance 时由 sharedInstance 内部调用一次，见 6056 行附近）；随后 `+[BluetoothManager sharedInstance] -> 0x282e64960 (first=1 queue_seen=0)`。
+- 15 个 ivar 全 0（`_localDevice`, `_session`, `_available`, `_state`, `_airplaneMode`, `_audioConnected`, `_scanningEnabled`, `_scanningInProgress`, `_scanningServiceMask`, `_discoveryAgent`, `_pairingAgent`, `_accessoryManager`, `_btAddrDict`, `_btDeviceDict`, `_denylistEnabled`）；属性 `available/enabled/powerState/connectable/isDiscoverable/deviceScanningEnabled/devicePairingEnabled` 全 0；`isBluetoothModificationAllowed` 未实现；轮询 t=1..960 s 无变化。
+- **`_setup:` 从未被调用**；`setSharedInstanceQueue:` 从未被调用（queue_seen=0）；`updatePowerState:powerSpec:` 从未被调用；`viewDidLoad BTSDevicesController` 发生（107 方法）。
+- XPC 探测：`com.apple.BTServer.le` 连接创建成功（无事件打印，未发消息）；`com.apple.BTServer` → "Connection invalid"；`com.apple.server.bluetooth.general.xpc` 连接创建成功。日志中 `exec BTLEServer` 仍 0，`exec BlueTool` 1、`bluetoothd` 3、`CRASH 8`（无 Preferences）、missing symbol 0；本段 bluetoothd 无重启、H4 connected 1。
+
+### 2) BluetoothManager 离线解析（WSL；/root/work/ios16/dscmem.py + workspace .tmp/bt-settings/*.py）
+- 共享缓存相对方法列表：`entsizeAndFlags=0xc000000f`（small|direct-relative）；**name 偏移基准 = sharedCacheRelativeMethodBase() = 0x18229979f**（115/115 命中），types/imp 相对各自字段地址。脚本 bm_names2.py、bm_dump2.py、bm_dis.py。
+- class_ro：flags+0, isz+8, name+24, baseMethods+32, protocols+40, ivars+48；指针 &0xFFFFFFFFF。dump：.tmp/bt-settings/bm_dump2.out、bm_dis.out、bm_dis2.out。
+- BluetoothManager：class 0x1e20a83b0，ro 0x1e20a8238，isz 0x51，methodlist 0x1d4d19458（78 个实例方法），ivars 0x1dac5d548。IMP：`-available` 0x1d4d0ca88（`ldr w8,[x0,#0x18]; cmp w8,#2; cset w0,eq` → `_available==2` 才 YES）、`-_attach` 0x1d4d0ccf0、`-_setup:` 0x1d4d0c818、`-init` 0x1d4d11ddc、`-enabled` 0x1d4d0ca98、`-powered` 0x1d4d0c730、`-setEnabled:` 0x1d4d12930、`-setPowered:` 0x1d4d128bc、`-bluetoothState` 0x1d4d0cc24、`-powerState` 0x1d4d0c74c、`+sharedInstance` 0x1d4d0ca9c、`+setSharedInstanceQueue:` 0x1d4d0cea0、`+sharedInstanceQueue` 0x1d4d11d84、`-_updateBluetoothState` 0x1d4d0c5b8、`-_updateAirplaneModeStatus` 0x1d4d0c28c、`-_powerChanged` 0x1d4d12980、`-postNotification:` 0x1d4d0c9d4、`-_postNotification:` 0x1d4d12734、`-_postNotificationWithArray:` 0x1d4d12630、`-_cleanup:` 0x1d4d124a0。
+- `-_attach` 反汇编：开头 `ldr w8,[x0,#0x18]; cbnz w8 → mov w0,#1; ret`；否则一大段设置（os_log 0x1d5901da0 等）→ 0x1d4d0ce08 `bl 0x1d5901d10(x0=[0x1deefa000+0xe50], x1=0x1e20a8188, x2=self)`；返回 0 → 0x1d4d0ce54 `mov w0,#1; str w0,[x19,#0x18]`（_available=1）并返回 1；否则记 lastInitError([0x1e20a8480])、`bl 0x1d4d1722c` 返回 0。
+- **stub 解析（01:27）**：0x1d5901d10 → **MobileBluetooth.framework 0x1b08fd88c**（args x0=[0x1deefa000+0xe50], x1=0x1e20a8188, x2=self；疑似 BTSession 类 API）；0x1d5901d58 → libMobileGestalt 0x19c55699c；0x1d5901e24 → libobjc 0x1800c13c0；0x1d5901ef0 → libsystem_trace 0x19c9bcd34；0x1d5901dac → libsystem_platform 0x1d1b021b0。
+- **矛盾待解**：`_attach` 返回 1 但 `_available`(off 0x18)=0、`_setup:` 未调。下一步 probe8：hook 内打印入口/出口 [self+0x18]；直接 msgSend `_attach` 后再读；观察 `-init` 前后；反汇编 MobileBluetooth 0x1b08fd88c 确认返回码语义及 [0x1deefa000+0xe50] 是什么。
+
+### 3) 下次开工步骤
+1. adb/fastboot 确认手机状态（应在 TWRP）。
+2. probe8：.tmp/settings-probe/probe7.c → probe8.c；build-wsl7.sh 改名（install_name 改 /usr/local/lib/libsweet-probe8.dylib）；照 gen_probe7.py / hfsvm-putroot41.sh / putroot41-vm.sh 生成 root42（=root41+probe8）；照 build-m7c23.ps1 生成 build-m7c24.ps1（cmdline 里 probe7→probe8）；run-vbt14.ps1（flash root42 → reboot bootloader → fastboot boot m2-m7c24.img → 30–60 s 开 设置→蓝牙 → TWRP → 拉 sweetlog → decode）。
+3. 离线：从 DSC 取 MobileBluetooth.framework 镜像并 capstone 反汇编 0x1b08fd88c；结合 `-_attach` 反汇编推参数含义。
+4. 其余待办不变：振动 H1/H2、相机 C1 5/5 PASS（C2+ 未做）、GPU G0 已实证/G1 未做、BT W2 协议栈已通但 UI 灰、docs/08 与 README 交付重写、0192–0198 等补丁入库核对；CI 用 macos-15 arm64 可成功。
+5. 红线：不写 boot/system/super；fastboot boot + TWRP；保留 9008；PMIC 只读（例外：GPIO6 0x41、相机 mode3 PMIC 写已获 m38258 授权）；补丁 append-only；持续更新本 notes。
+
 ## 最新（01-02 04:24）：Settings 蓝牙开关灰 —— 探针路线进展与停点
 
 **用户指令：** m40423「卧槽我要睡觉了，你找个地方停下吧」。手机当前停在 **TWRP**（recovery，serial 7a9ba189）；off 状态已刷 root36（+m7c18），因为 probe2 的 bug 打开设置会闪退，**下次开工第一步就是刷 root37 + 启动 m7c19**。
